@@ -1,0 +1,31 @@
+[package]
+name = "furldb"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "FurlDB — a pure-Rust columnar analytics engine tuned for FurlPay workloads"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/FurlPay/furldb"
+keywords = ["analytics", "columnar", "olap", "database", "rust"]
+categories = ["database"]
+
+# Standalone crate: stops Cargo walking up into the parent tree, which contains
+# an unrelated empty Cargo.toml.
+[workspace]
+
+[lib]
+name = "furldb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "furldb"
+path = "src/bin/furldb.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
