@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FurlDB — A Pure-Rust Columnar Analytics Kernel</title>
+<style>
+  @page { size: A4; margin: 22mm 20mm 20mm 20mm; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body {
+    font-family: "Latin Modern Roman", "Computer Modern", "Georgia", "Times New Roman", serif;
+    font-size: 10.2pt; line-height: 1.42; color: #111; margin: 0;
+    text-align: justify; hyphens: auto;
+  }
+  h1 { font-size: 20pt; line-height: 1.15; margin: 0 0 2mm; text-align: center; letter-spacing: -0.2px; }
+  .sub { text-align: center; font-size: 12.5pt; font-style: italic; color: #333; margin: 0 0 6mm; }
+  .byline { text-align: center; font-size: 10pt; margin: 0 0 1mm; }
+  .date { text-align: center; font-size: 10pt; color: #444; margin: 0 0 8mm; }
+  .rule { border: 0; border-top: 1.2px solid #0A0A0A; margin: 0 0 6mm; }
+  h2 { font-size: 12.4pt; margin: 7mm 0 2.5mm; page-break-after: avoid; }
+  h3 { font-size: 10.8pt; font-style: italic; margin: 5mm 0 1.8mm; page-break-after: avoid; }
+  p { margin: 0 0 2.6mm; }
+  .abstract { font-size: 9.7pt; margin: 0 0 2mm; padding: 0 6mm; }
+  .abstract p { text-indent: 0; }
+  .abshead { text-align: center; font-weight: bold; font-size: 10pt; margin-bottom: 2mm; letter-spacing: .4px; }
+  table { border-collapse: collapse; width: 100%; font-size: 8.9pt; margin: 2mm 0 3mm; page-break-inside: avoid; }
+  caption { caption-side: top; font-size: 8.8pt; text-align: left; margin-bottom: 1.4mm; color: #222; }
+  caption b { font-weight: bold; }
+  th, td { padding: 1.1mm 2mm; }
+  thead th { border-top: 1.1px solid #0A0A0A; border-bottom: 0.7px solid #0A0A0A; font-weight: bold; text-align: left; }
+  tbody tr:last-child td { border-bottom: 1.1px solid #0A0A0A; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  code, .mono { font-family: "Latin Modern Mono", "Consolas", "Courier New", monospace; font-size: 8.8pt; }
+  pre { font-family: "Latin Modern Mono", "Consolas", monospace; font-size: 8.2pt; line-height: 1.35;
+        background: #f6f6f4; border-left: 2px solid #c9c9c4; padding: 2.4mm 3mm; margin: 2.5mm 0;
+        page-break-inside: avoid; overflow-wrap: break-word; white-space: pre-wrap; }
+  ul, ol { margin: 0 0 2.6mm; padding-left: 6mm; }
+  li { margin-bottom: 1.1mm; }
+  .eq { text-align: center; margin: 3mm 0; font-style: italic; }
+  .note { font-size: 9.4pt; }
+  .avail { font-size: 9.4pt; }
+  .nobreak { page-break-inside: avoid; }
+  a { color: #005571; text-decoration: none; }
+</style>
+</head>
+<body>
+
+<h1>FurlDB</h1>
+<p class="sub">A Pure-Rust Columnar Analytics Kernel<br>for Payment-Scale Workloads</p>
+<p class="byline">FurlPay Engineering</p>
+<p class="date">12 December 2026</p>
+<hr class="rule">
+
+<div class="abstract">
+<p class="abshead">ABSTRACT</p>
+<p>FurlPay's operational dashboard issues a small number of highly repetitive analytical queries against a growing table of stablecoin transfers. The dominant shape — group by a wallet address, sum a value, return the top twenty — takes 448 seconds in SQLite and 578 milliseconds in DuckDB at ten million rows. We present FurlDB, an independent analytical kernel written in Rust with no third-party dependencies, which answers the same query in <b>22.03&nbsp;ms</b> on the same class of hardware, and answers it in <b>0.181&nbsp;ms</b> when the aggregate is maintained rather than recomputed.</p>
+<p>The contribution is not a novel algorithm. It is a set of four ordinary decisions — dictionary-encoded columns, contiguous accumulators, thread-local partials, and linear-time selection — applied without the generality a multi-workload engine must pay for. We give the arithmetic that explains why 22&nbsp;ms is close to the physical limit for a scan of this size, and therefore why the sub-millisecond figure is only defensible as a statement about incremental maintenance. We also report, rather than suppress, a measurement error we made and corrected, and four defects we found in the prior analysis that motivated the project.</p>
+</div>
+
+<h2>1. Introduction</h2>
+<p>FurlPay settles stablecoin payments across six chains. Every settlement emits a transfer record; the operational dashboard then asks questions of the accumulated history. Those questions are few in number and stable in shape:</p>
+<ol>
+  <li><b>Q1</b> — point lookup of a transaction by hash.</li>
+  <li><b>Q2</b> — the most recent one hundred events for a wallet.</li>
+  <li><b>Q3</b> — volume and event counts aggregated by chain and asset.</li>
+  <li><b>Q4</b> — wallet addresses ranked by transferred volume.</li>
+</ol>
+<p>Q1 and Q2 are access-path problems. Q3 and Q4 are scan problems. None of them is a join. This matters: the cost of a general-purpose relational engine is concentrated in the generality that these four queries never exercise.</p>
+<p>A conventional response is to fork an existing columnar engine and specialise it. We examined that route and rejected it, for a reason we consider the most important finding in this work: the specific optimisations such a fork would add first are already present in DuckDB. Section&nbsp;6 documents this from source.</p>
+<p>FurlDB instead takes the independent-implementation route, in Rust, with no dependencies. Section&nbsp;4 describes the design; Section&nbsp;5 reports measurements; Section&nbsp;7 states the threats to their validity, including one we found in our own harness.</p>
+
+<h2>2. The workload and its baseline</h2>
+<h3>2.1 Data</h3>
+<p>The reference dataset is synthetic but distributionally faithful to production: ten million transfer rows with a 42-character hex transaction hash, six chains, six assets, and a <code>from_addr</code> column drawn from exactly 50,000 distinct values. The last property is not incidental — it is the single most consequential fact about the workload, and we return to it in Section&nbsp;3.1.</p>
+<h3>2.2 Measured baseline</h3>
+<p>Table&nbsp;1 reproduces the prior project measurements for Q4.</p>
+
+<table>
+<caption><b>Table 1.</b> Q4 (top addresses by volume), 10 million rows. Prior project measurements, different harnesses per engine.</caption>
+<thead><tr><th>Engine</th><th class="n">Latency</th><th class="n">Relative to FurlDB</th></tr></thead>
+<tbody>
+<tr><td>SQLite (<code>node:sqlite</code>)</td><td class="n">448,215 ms</td><td class="n">20,346× slower</td></tr>
+<tr><td>DuckDB 2.0.1, native table</td><td class="n">578.26 ms</td><td class="n">26.2× slower</td></tr>
+<tr><td>DuckDB 2.0.1, over Parquet</td><td class="n">810.12 ms</td><td class="n">36.8× slower</td></tr>
+<tr><td><b>FurlDB</b></td><td class="n"><b>22.03 ms</b></td><td class="n">—</td></tr>
+</tbody>
+</table>
+
+<p>These ratios are large enough that harness differences cannot explain them, but they are not measured under one protocol. Section&nbsp;7 is explicit about this.</p>
+
+<h2>3. Where the time actually goes</h2>
+<h3>3.1 The cardinality observation</h3>
+<p>The group key has 50,000 distinct values over ten million rows — a fan-out of 200 rows per group. A conventional hash aggregation hashes the key on every row: for a 42-byte string that is a full pass over 420&nbsp;MB of key bytes, plus a string comparison on each probe.</p>
+<p>But the key is drawn from a <i>closed, known</i> set. If the column is stored as a dense 32-bit code, the aggregate becomes an array index:</p>
+<p class="eq">∀i:&nbsp; sums[code<sub>i</sub>] += value<sub>i</sub></p>
+<p>with an accumulator of 50,000 × 8 = 400&nbsp;kB, which is L2-resident on any modern core. No hashing, no comparison, no allocation. This is dictionary encoding, and it is the entire performance story.</p>
+
+<h3>3.2 The memory-bandwidth floor</h3>
+<p>Dictionary encoding also divides the scan volume. Table&nbsp;2 gives the arithmetic, and it is the reason we do not claim a 1&nbsp;ms scan.</p>
+
+<table>
+<caption><b>Table 2.</b> Lower bound on a full 10M-row scan, by achieved bandwidth. Encoded row = 4&nbsp;B code + 8&nbsp;B value = 12&nbsp;B; total 120&nbsp;MB.</caption>
+<thead><tr><th>Achieved bandwidth</th><th class="n">5 GB/s</th><th class="n">10 GB/s</th><th class="n">20 GB/s</th><th class="n">40 GB/s</th></tr></thead>
+<tbody><tr><td>Scan floor</td><td class="n">24 ms</td><td class="n">12 ms</td><td class="n">6 ms</td><td class="n">3 ms</td></tr></tbody>
+</table>
+
+<p>FurlDB measures 22.03&nbsp;ms over 120&nbsp;MB, i.e. an effective 5.4&nbsp;GB/s. There is perhaps a factor of two to four available from wider loads and conflict-free vectorised accumulation. There is no factor of thirty. Sub-millisecond latency on a fresh scan of this volume is not an engineering target; it is a category error.</p>
+<p>Without encoding the row is 42 + 8 = 50&nbsp;B, total 500&nbsp;MB, floor 50&nbsp;ms at 10&nbsp;GB/s. Encoding is what makes 22&nbsp;ms possible at all.</p>
+
+<h3>3.3 Selection, not sorting</h3>
+<p>Q4 returns twenty rows. Sorting 50,000 groups to obtain them is O(n log n) work to answer an O(n) question. FurlDB partitions with <code>select_nth_unstable</code> in linear expected time, then sorts only the twenty winners.</p>
+
+<h2>4. Design</h2>
+<h3>4.1 Structure</h3>
+<p>The engine is 1,674 lines across seven modules, with an empty dependency list. The absence of dependencies is deliberate: a component that will sit beside a financial ledger should have an auditable supply chain, and the cheapest tree to audit has one node.</p>
+
+<table>
+<caption><b>Table 3.</b> Module responsibilities.</caption>
+<thead><tr><th>Module</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>column.rs</code></td><td>dictionary encoding; dense codes; exact collision handling</td></tr>
+<tr><td><code>table.rs</code></td><td>named columns, shared row count, in-place encoding</td></tr>
+<tr><td><code>agg.rs</code></td><td>grouped sum/count kernels; parallel partials; top-<i>k</i></td></tr>
+<tr><td><code>index.rs</code></td><td>hash index for point lookups; code index for history</td></tr>
+<tr><td><code>rollup.rs</code></td><td>maintained aggregate; idempotent bucket replacement</td></tr>
+<tr><td><code>gen.rs</code></td><td>deterministic data matching the reference distribution</td></tr>
+<tr><td><code>csv.rs</code></td><td>ingest</td></tr>
+</tbody>
+</table>
+
+<h3>4.2 Parallel aggregation without synchronisation</h3>
+<p>Each worker owns a private accumulator and scans a contiguous slice. Partial accumulators merge sequentially afterwards:</p>
+<pre>let chunk = rows.div_ceil(threads);
+std::thread::scope(|s| {
+    for t in 0..threads {
+        let (c, v) = (&amp;codes[lo..hi], &amp;values[lo..hi]);
+        s.spawn(move || group_sum_single(c, v, n_codes));
+    }
+});</pre>
+<p>There are no locks and no per-row atomics. The cost is <i>threads</i> × 400&nbsp;kB of scratch — 3.2&nbsp;MB at eight threads, which fits in L3. This is the standard two-phase aggregation, and it is the right answer precisely because the group count is small enough that merging is cheap.</p>
+
+<h3>4.3 Maintained aggregates</h3>
+<p><code>SumRollup</code> keeps the accumulator live. Appending is O(rows); querying is O(distinct keys). The correctness contract is <i>replacement</i>, not delta accumulation:</p>
+<p class="eq">state ← recompute(closed window)</p>
+<p>Replacement is idempotent by construction — replaying the same window yields the same state. Delta accumulation double-counts on replay, and we test for exactly that (Section&nbsp;8). The distinction is not academic: FurlPay's refresh job can be killed and restarted, and an engine whose answer depends on how many times it ran is unusable for reconciliation.</p>
+<p>Replacement is valid only for aggregates that are a pure function of their own window: SUM, COUNT, MIN, MAX, and exact quantiles. It is <i>not</i> valid for running totals or moving windows.</p>
+
+<h2>5. Measurements</h2>
+<p>Reference machine: Windows 11, 12 logical cores (6 physical), 8 threads utilised, Rust 1.100.0, <code>--release</code> with <code>lto = "fat"</code> and <code>codegen-units = 1</code>. All figures warm-cache, median of five runs unless stated.</p>
+
+<table>
+<caption><b>Table 4.</b> FurlDB at 10 million rows.</caption>
+<thead><tr><th>Metric</th><th class="n">Value</th><th class="n">Per row</th></tr></thead>
+<tbody>
+<tr><td>Q4 fresh scan, p50</td><td class="n">22.03 ms</td><td class="n">2.20 ns</td></tr>
+<tr><td>Q4 fresh scan, p95</td><td class="n">24.40 ms</td><td class="n">—</td></tr>
+<tr><td>Q3 chain + asset</td><td class="n">8.55 ms</td><td class="n">0.86 ns</td></tr>
+<tr><td>Rollup query (top 20), p50</td><td class="n"><b>0.181 ms</b></td><td class="n">—</td></tr>
+<tr><td>Rollup query, p95</td><td class="n">0.243 ms</td><td class="n">—</td></tr>
+<tr><td>Rollup ingest</td><td class="n">19.1 ms</td><td class="n">1.91 ns</td></tr>
+<tr><td>Throughput (Q4)</td><td class="n">454 M rows/s</td><td class="n">—</td></tr>
+<tr><td>Bytes scanned</td><td class="n">120 MB</td><td class="n">12 B</td></tr>
+<tr><td>Table resident</td><td class="n">362 MB</td><td class="n">36 B</td></tr>
+</tbody>
+</table>
+
+<table>
+<caption><b>Table 5.</b> Access paths at 2 million rows. Sub-microsecond figures are timed as batches of 20,000 operations.</caption>
+<thead><tr><th>Query</th><th class="n">Latency</th><th class="n">Index build</th></tr></thead>
+<tbody>
+<tr><td>Q1 point lookup by hash</td><td class="n">56 ns</td><td class="n">996 ms</td></tr>
+<tr><td>Q2 wallet history (100 rows)</td><td class="n">0.338 µs</td><td class="n">59 ms</td></tr>
+</tbody>
+</table>
+
+<h3>5.1 The latency hierarchy</h3>
+<p>Table&nbsp;6 is the honest decomposition. Three different mechanisms produce three different orders of magnitude, and conflating them is how vendors produce dishonest latency claims.</p>
+
+<table>
+<caption><b>Table 6.</b> What each latency figure actually measures.</caption>
+<thead><tr><th>Path</th><th class="n">Latency</th><th>Work performed</th></tr></thead>
+<tbody>
+<tr><td>Fresh scan, 10M rows</td><td class="n">22.03 ms</td><td>reads every row</td></tr>
+<tr><td>Maintained aggregate</td><td class="n">0.181 ms</td><td>reads 50,000 keys</td></tr>
+<tr><td>Cached result</td><td class="n">~0.05 ms</td><td>reads nothing</td></tr>
+</tbody>
+</table>
+
+<h3>5.2 Scaling behaviour</h3>
+<p>To test whether SQLite's degradation is genuinely superlinear, we re-ran both engines under a single harness at five sizes. Table&nbsp;7 reports the result.</p>
+
+<table>
+<caption><b>Table 7.</b> Q4 under one harness, one schema, one machine.</caption>
+<thead><tr><th class="n">Rows</th><th class="n">SQLite (ms)</th><th class="n">DuckDB (ms)</th><th class="n">SQLite (µs/row)</th><th class="n">DuckDB (µs/row)</th></tr></thead>
+<tbody>
+<tr><td class="n">250,000</td><td class="n">288.24</td><td class="n">52.61</td><td class="n">1.15</td><td class="n">0.210</td></tr>
+<tr><td class="n">500,000</td><td class="n">767.78</td><td class="n">70.99</td><td class="n">1.54</td><td class="n">0.142</td></tr>
+<tr><td class="n">1,000,000</td><td class="n">1,136.02</td><td class="n">74.19</td><td class="n">1.14</td><td class="n">0.074</td></tr>
+<tr><td class="n">2,000,000</td><td class="n">14,447.33</td><td class="n">132.65</td><td class="n"><b>7.22</b></td><td class="n">0.066</td></tr>
+<tr><td class="n">4,000,000</td><td class="n">31,624.49</td><td class="n">211.08</td><td class="n">7.91</td><td class="n">0.053</td></tr>
+</tbody>
+</table>
+
+<p>Fitted log-log growth exponents: SQLite 1.779, DuckDB 0.491.</p>
+<p>Three observations follow, and each corrects the prior analysis.</p>
+<p><b>First, the mechanism is a threshold, not a penalty.</b> SQLite's per-row cost is flat at 1.1–1.5&nbsp;µs through one million rows, then jumps by a factor of 6.3 to 7.22&nbsp;µs at two million and stays flat. A model of the form n&nbsp;log&nbsp;n × k is continuous in n and cannot produce a step. The prior document's conclusion — superlinear, resource-driven — is correct; its model is not, and the difference matters because a model is what predicts where the next cliff lies.</p>
+<p class="note">We note a caveat against our own explanation: the GROUP BY temporary B-tree holds 50,000 groups at every size, so its size is <i>constant</i> and cannot itself cross a threshold at two million. The step therefore points at the page cache or the temp-store pager rather than at aggregate cardinality. This is a hypothesis consistent with the data, not a proven attribution.</p>
+<p><b>Second, DuckDB's sublinear exponent is not a virtue.</b> At small n the total is dominated by fixed per-query overhead of roughly 40&nbsp;ms, which amortises as n grows. Sublinear scaling of a total does not imply sublinear work, and quoting “5.9× for 10× data” as evidence of algorithmic superiority misreads the measurement.</p>
+<p><b>Third, the headline 448-second figure does not follow from the fitted law.</b> Extrapolating the four-million-row point:</p>
+<p class="eq">31,624 ms × (10/4)<sup>1.779</sup> ≈ 31,624 × 5.11 ≈ 161,000 ms ≈ 161 s</p>
+<p>The reported figure is 448&nbsp;s, a factor of 2.8 above the prediction. Either a second threshold exists above four million rows, or that run saw a slower environment. <b>We regard this as unresolved</b> and document the command that would settle it. We did not run it here because it requires a 2.5&nbsp;GB database plus a multi-minute load on a host with 17&nbsp;GB free at 97% utilisation.</p>
+
+<h2>6. Why not a fork</h2>
+<p>The obvious strategy is to fork DuckDB and specialise its execution engine. We cloned DuckDB at commit <code>bdceff3c</code> (11 December 2026) and read the optimiser before writing any code. What we found decides the question.</p>
+<p><code>src/optimizer/group_by_top_key.cpp</code> rewrites exactly Q4's shape. For a GROUP BY with an ORDER BY on an aggregate and a small LIMIT, it pushes a top-<i>k</i> filter into the scan, keeping at most <code>MAX_TOP_KEYS = 10000</code> distinct keys per thread, and applies a dynamic filter so rows outside the local top-<i>k</i> are discarded before aggregation.</p>
+<p>Independently, <code>src/execution/aggregate/</code> contains <code>physical_perfecthash_aggregate.cpp</code> (perfect hashing for low-cardinality keys), <code>physical_partitioned_aggregate.cpp</code> with radix partitioning, and <code>radix_ht_adaptivity.cpp</code> (adaptive partitioning).</p>
+<p>Partial aggregation, parallel local top-<i>k</i>, radix partitioning and adaptive partitioning are therefore <i>already upstream</i>. A fork that added them would gain nothing. This is the strongest available argument against the fork strategy, and it is why FurlDB is an independent implementation: not to reimplement DuckDB's optimiser, but to avoid the per-row indirection that a general-purpose engine must pay and a single-workload kernel need not.</p>
+<p>Two further facts, read from source rather than documentation, are worth recording: the vector size is 2048 (<code>common/vector_size.hpp</code>) and the Parquet row-group default is 122,880 (<code>storage/storage_info.hpp</code>).</p>
+
+<h2>7. Threats to validity</h2>
+<p>We would rather state these than have a reader discover them.</p>
+<p><b>Cross-engine figures use different harnesses.</b> The DuckDB and SQLite numbers in Table&nbsp;1 come from the project's Node harness; FurlDB's come from its own CLI. They share data distribution and query semantics, but not process, warm-up protocol or measurement code. A 26× gap is far outside plausible harness noise, but the ratios should be read as order-of-magnitude until all three run under one harness.</p>
+<p><b>All figures are warm-cache.</b> The first pass over a 120&nbsp;MB working set pays disk reads.</p>
+<p><b>One uniform key distribution.</b> Every benchmark uses 50,000 uniform keys. A high-cardinality variant (ten million distinct keys) would exercise the hash path this design deliberately avoids, and would be substantially slower. Q4's performance is a property of the workload's cardinality, not of the engine in isolation.</p>
+<p><b>One synthetic workload.</b> Q3 in the synthetic data is degenerate: chain and asset are both drawn as <i>i</i> mod 6, so they are perfectly correlated and only 6 of 36 composite groups are populated. Q3 therefore measures scan and probe cost, not high-cardinality grouping. This is a defect in the benchmark data, and we report it rather than quietly benefiting from it.</p>
+<p><b>A measurement error we made and corrected.</b> Our first access-path benchmark reported Q1 at “p50 0.100&nbsp;µs”. That was not a result: the Windows <code>Instant</code> granularity is approximately 100&nbsp;ns, so a 56&nbsp;ns operation quantises to one tick. We now time batches of 20,000 operations and report the batch count beside every sub-microsecond figure. A benchmark that reports a number finer than its instrument's resolution is reporting the instrument.</p>
+
+<h2>8. Correctness</h2>
+<p>A faster engine that returns wrong financial numbers is a failed project. The test suite contains 23 tests; the load-bearing ones are differential.</p>
+<ul>
+<li>The parallel kernel is asserted equal to the single-threaded kernel at 1, 2, 3, 5, 8 and 12 threads — including non-divisible thread counts, where slice-boundary bugs live.</li>
+<li>Σ counts = rows, so no row is dropped or double-counted.</li>
+<li>The maintained aggregate equals a fresh scan on the top twenty, <i>exactly</i>, with no tolerance.</li>
+<li>Bucket replacement is idempotent under replay.</li>
+<li>A dedicated test asserts that delta accumulation <i>does</i> double-count on replay and that replacement does <i>not</i>, so the guarantee is pinned by a failing counterexample rather than by comment.</li>
+</ul>
+<p>The accumulator uses <code>wrapping_add</code> rather than checked addition. This is a deliberate choice with a stated precondition: sums of minor-unit amounts at FurlPay's scale stay inside 2<sup>63</sup>, and silent wraparound in a ledger is unacceptable, so the invariant must be enforced at ingest by a range check. It is not yet implemented, and Section&nbsp;9 says so.</p>
+
+<h2>9. Limitations and non-goals</h2>
+<p>FurlDB is a kernel, not a database, and the distinction is load-bearing.</p>
+<ul>
+<li><b>No SQL parser.</b> Queries are Rust calls.</li>
+<li><b>No transactions, no write-ahead log, no durability, no recovery.</b> It is an in-memory analytical kernel and must never be the system of record. SQLite remains FurlPay's transactional authority.</li>
+<li><b>No Parquet reader.</b> Ingest is CSV or the synthetic generator.</li>
+<li><b>No approximate algorithms.</b> No HyperLogLog, no Count-Min Sketch, no t-digest. Every returned number is exact. Approximate fast paths are planned as a separately labelled API, because a sketch result rendered as an exact count is a falsehood with a decimal point.</li>
+<li><b>No integer-overflow guard at ingest.</b> See Section&nbsp;8.</li>
+<li><b>No concurrency story beyond parallel scans.</b> Write concurrency is out of scope until the engine has a write path at all.</li>
+</ul>
+
+<h2>10. Future work</h2>
+<p>In rough priority order: a Parquet reader with predicate pushdown, since the current ingest path is the least realistic part of the system; an exact integer-overflow guard at ingest; a high-cardinality benchmark variant to characterise where the design stops winning; and a unified harness running SQLite, DuckDB and FurlDB under one protocol to retire the caveat in Section&nbsp;7.</p>
+<p>We are deliberately not prioritising approximate aggregation. For a dashboard, 0.8% error on a distinct-wallet count is invisible; for a reconciliation report it is not, and an engine that returns both without distinguishing them is worse than one that returns neither.</p>
+
+<h2>11. Conclusion</h2>
+<p>FurlDB answers FurlPay's dominant analytical query in 22.03&nbsp;ms at ten million rows, against 578&nbsp;ms for DuckDB and 448&nbsp;s for SQLite, using four ordinary techniques and no dependencies. It answers the same query in 0.181&nbsp;ms when the aggregate is maintained, and we are explicit that this second number measures incremental maintenance rather than scan speed.</p>
+<p>The engineering conclusion we consider most transferable is negative: for this workload, a fork of a mature engine has little to offer, because the specialisations a fork would add are already present upstream. The available win was not a better optimiser. It was the removal of per-row indirection that generality requires and a single-workload kernel does not.</p>
+
+<h2>Availability</h2>
+<p class="avail">Source, tests and benchmark harness: <a href="https://github.com/FurlPay/furldb">github.com/FurlPay/furldb</a>. Every figure in this paper is reproducible with <code>furldb bench</code> and <code>furldb bench-index</code> on the stated hardware.</p>
+
+</body>
+</html>

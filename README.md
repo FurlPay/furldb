@@ -161,6 +161,16 @@ Being precise about scope is the difference between an engine and a demo.
 SQLite remains FurlPay's transactional authority. FurlDB is an optional read
 path and nothing else.
 
+## Whitepaper
+
+A full technical paper — problem statement, the cardinality argument, the
+memory-bandwidth floor, design, measurements, threats to validity, and the
+source-level case against forking DuckDB:
+
+- **[furldb-whitepaper.pdf](paper/furldb-whitepaper.pdf)** — 7 pages, A4
+- **[furldb-whitepaper.tex](paper/furldb-whitepaper.tex)** — LaTeX source (canonical)
+- **[paper/build.sh](paper/build.sh)** — `tectonic`, `pdflatex`, or a browser fallback
+
 ## Benchmarks in full
 
 The complete measurement record — including the SQLite scaling curve that
