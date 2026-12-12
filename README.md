@@ -161,6 +161,66 @@ Being precise about scope is the difference between an engine and a demo.
 SQLite remains FurlPay's transactional authority. FurlDB is an optional read
 path and nothing else.
 
+## Blockchain & validator intelligence
+
+FurlDB also models validator duty telemetry, because a payment engine that
+cannot see consensus is blind to the thing that decides whether a settlement is
+real.
+
+The design refuses to flatten chains into one schema. Bitcoin has no
+proof-of-stake validators at all, Solana votes, Cosmos signs precommits, and
+Polkadot nominates — so `duty_kinds()` returns what is *meaningful* per chain and
+analytics intersect with it before dividing.
+
+```
+$ furldb chains
+chain        consensus          pos?       native db              duty kinds
+bitcoin      ProofOfWork        NO         LevelDb                block-produced
+ethereum     AttestationPos     yes        PebbleDb               attestation, block-proposal, sync-committee
+solana       VotePos            yes        RocksDb                vote, leader-slot
+cosmos-hub   BftCommittee       yes        Custom("cometbft-kv + iavl") prevote, precommit, block-proposal
+polkadot     NominatedPos       yes        RocksDb                block-proposal, backing
+tron         DelegatedPos       yes        LevelDb                block-produced
+```
+
+### Measured — validator duty ledger
+
+```
+$ furldb validator-bench --validators 200 --slots 20000
+ingest 4,000,000 duties        667 ms   5.99 M duties/s   (167 ns/duty)
+replay 4,000,000 duties        820 ms   idempotent, ledger size unchanged
+network participation          97.55%   performed 3,901,640 / missed 97,960
+nakamoto coefficient           >1/3 = 48 entities, >1/2 = 76 entities
+reorg at height 19,900         20,000 duties orphaned in 42.9 ms, evidence retained
+reorg past finality            refused: "would orphan finalised data"
+pending excluded               400 duties held out of the denominator
+```
+
+Three properties are enforced, not documented:
+
+- **Idempotent ingestion.** A duty's identity is a hash of
+  `(chain, validator, kind, height, epoch)` — not arrival order or timestamp. A
+  full replay of the feed leaves the ledger byte-identical.
+- **Reorg awareness.** Duties on a losing branch become `Orphaned`, are removed
+  from the participation denominator, and are **retained as evidence**. A
+  rewind also demotes previously-`Confirmed` duties back to `Pending`, because
+  a shorter chain no longer buries them.
+- **Unknown is not zero.** `Participation::rate()` returns `None` when nothing
+  has settled, so a dashboard cannot render "0%" for a measurement it never
+  took.
+
+The research behind the chain table — what each node client actually stores, and
+why none of them can serve these queries — is in
+**[docs/BLOCKCHAIN_STORAGE_RESEARCH.md](docs/BLOCKCHAIN_STORAGE_RESEARCH.md)**.
+
+### Asset-aware money
+
+`SUM(value)` over a mixed-asset table returns a number with no unit. `Amount`
+refuses to add USDC to ETH at runtime, uses checked arithmetic (no `wrapping_add`
+on a ledger total), and keeps per-asset totals in a `Portfolio`. The only
+sanctioned cross-asset sum is `stablecoin_usd()`, which returns `None` the moment
+a volatile asset is present.
+
 ## Whitepaper
 
 A full technical paper — problem statement, the cardinality argument, the

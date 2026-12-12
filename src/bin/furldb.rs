@@ -4,6 +4,8 @@
 //! no hard-coded results.
 
 use furldb::agg::{compose_column, group_sum_parallel, top_k_by_sum};
+use furldb::chain::{Chain, DutyKind, DutyOutcome};
+use furldb::validator::{nakamoto_coefficient, DutyLedger, Ingest};
 use furldb::gen::{transfers, GenOpts, FROM_CARDINALITY};
 use furldb::index::{CodeIndex, KeyIndex};
 use furldb::rollup::SumRollup;
@@ -22,6 +24,8 @@ fn main() {
         "bench" => bench(&args),
         "bench-index" => bench_index(&args),
         "verify" => verify(&args),
+        "validator-bench" => validator_bench(&args),
+        "chains" => chains(),
         _ => help(),
     }
 }
@@ -34,6 +38,8 @@ USAGE:
   furldb bench        [--rows N] [--threads T] [--reps R]   aggregation (Q3, Q4)
   furldb bench-index  [--rows N] [--reps R]                  point lookup, history (Q1, Q2)
   furldb verify       [--rows N]                             differential correctness checks
+  furldb chains                                              chain capabilities and native DBs
+  furldb validator-bench [--validators N] [--slots N]        validator duty ledger (finality, reorg)
 
 Defaults: --rows 10000000  --threads {}  --reps 5",
         furldb::VERSION,
@@ -332,4 +338,185 @@ fn verify(args: &[String]) {
     println!("  [ok] bucket replacement is idempotent under replay");
 
     println!("\nall checks passed");
+}
+
+/// Print what each chain actually has. This exists so a caller can see the
+/// capability table rather than infer it from marketing.
+fn chains() {
+    println!("FurlDB chain capability table\n");
+    println!(
+        "{:<12} {:<18} {:<10} {:<22} {}",
+        "chain", "consensus", "pos?", "native db", "duty kinds"
+    );
+    println!("{}", "-".repeat(104));
+    for c in Chain::ALL {
+        let kinds: Vec<&str> = c.duty_kinds().iter().map(|k| k.as_str()).collect();
+        println!(
+            "{:<12} {:<18} {:<10} {:<22} {}",
+            c.name(),
+            format!("{:?}", c.consensus()),
+            if c.has_pos_validators() { "yes" } else { "NO" },
+            format!("{:?}", c.native_db()),
+            kinds.join(", ")
+        );
+    }
+    println!();
+    println!("Bitcoin is listed with no proof-of-stake validator duties on purpose:");
+    println!("it has none. Reporting a Bitcoin validator participation rate would be");
+    println!("reporting a measurement that was never taken.");
+}
+
+/// Validator duty ledger benchmark: ingest, finality, reorg, participation.
+fn validator_bench(args: &[String]) {
+    let validators = flag(args, "--validators", 200);
+    let slots = flag(args, "--slots", 20_000);
+    let confirmations = 2u32;
+
+    println!("FurlDB validator-bench — Ethereum-shaped duty ledger");
+    println!(
+        "  validators={validators}  slots={slots}  confirmations={confirmations}  chain=ethereum"
+    );
+
+    let mut l = DutyLedger::new(Chain::Ethereum, confirmations);
+    for v in 0..validators {
+        l.register(&format!("val-{v:04}"));
+    }
+    let head = slots as u64;
+    l.chain_state.advance(head).expect("advance head");
+
+    // ---- ingest ---------------------------------------------------------
+    let t0 = Instant::now();
+    let mut accepted = 0u64;
+    let mut dup = 0u64;
+    for v in 0..validators as u32 {
+        for h in 1..=slots as u64 {
+            // ~2% miss rate, deterministic and skewed by validator so the
+            // worst-offender ranking has something real to rank.
+            // Per-validator miss rate between 0.5% and 4.4%, so the
+            // worst-offender ranking is not a tie.
+            let miss_pct = 5 + (v as u64 % 40);
+            let missed =
+                h.wrapping_mul(2_654_435_761).wrapping_add(v as u64) % 1000 < miss_pct;
+            let outcome = if missed {
+                DutyOutcome::Missed
+            } else {
+                DutyOutcome::Performed
+            };
+            match l.observe(v, DutyKind::Attestation, outcome, h, 0, 1_760_000_000 + h as i64) {
+                Ingest::Accepted => accepted += 1,
+                Ingest::Duplicate => dup += 1,
+                Ingest::WrongDutyForChain => {}
+            }
+        }
+    }
+    let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "\n  ingest {accepted} duties in {ingest_ms:.1} ms  ({:.2} M duties/s, {:.0} ns/duty)",
+        accepted as f64 / (ingest_ms / 1000.0) / 1e6,
+        ingest_ms * 1e6 / accepted as f64
+    );
+
+    // ---- idempotency: replay the entire feed ---------------------------
+    let t1 = Instant::now();
+    let before = l.len();
+    let mut replay_dup = 0u64;
+    for v in 0..validators as u32 {
+        for h in 1..=slots as u64 {
+            // Per-validator miss rate between 0.5% and 4.4%, so the
+            // worst-offender ranking is not a tie.
+            let miss_pct = 5 + (v as u64 % 40);
+            let missed =
+                h.wrapping_mul(2_654_435_761).wrapping_add(v as u64) % 1000 < miss_pct;
+            let outcome = if missed {
+                DutyOutcome::Missed
+            } else {
+                DutyOutcome::Performed
+            };
+            if l.observe(v, DutyKind::Attestation, outcome, h, 0, 1_760_000_000 + h as i64)
+                == Ingest::Duplicate
+            {
+                replay_dup += 1;
+            }
+        }
+    }
+    let replay_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "  replay {replay_dup} duties in {replay_ms:.1} ms -> all duplicates, ledger size {before} -> {}",
+        l.len()
+    );
+    assert_eq!(l.len(), before, "replay must not grow the ledger");
+    assert_eq!(dup, 0, "first pass must have no duplicates");
+
+    // ---- finality -------------------------------------------------------
+    l.chain_state.finalize(head - 500).expect("finalize");
+    l.refresh_finality();
+    let p = l.network_participation();
+    println!(
+        "\n  network participation: performed={} missed={} pending={} orphaned={}",
+        p.performed, p.missed, p.pending, p.orphaned
+    );
+    match p.rate() {
+        Some(r) => println!("  settled participation rate = {:.4}%", r * 100.0),
+        None => println!("  settled participation rate = unknown (no settled duties)"),
+    }
+
+    // ---- worst offenders ------------------------------------------------
+    let worst = l.worst_offenders(3);
+    println!("\n  worst offenders by missed settled duties:");
+    for (name, missed, rate) in &worst {
+        match rate {
+            Some(r) => println!("    {name} missed={missed} rate={:.4}%", r * 100.0),
+            None => println!("    {name} missed={missed} rate=unknown"),
+        }
+    }
+
+    // ---- nakamoto -------------------------------------------------------
+    // Synthesised stake with a deliberately concentrated tail, so the
+    // coefficient is meaningful rather than uniform.
+    let stakes: Vec<i64> = (0..validators)
+        .map(|i| {
+            let base = 32_000_000_000i64; // 32 ETH in gwei
+            base + ((i as i64 * 2_654_435_761) % 64_000_000_000)
+        })
+        .collect();
+    let n33 = nakamoto_coefficient(&stakes, 1, 3);
+    let n50 = nakamoto_coefficient(&stakes, 1, 2);
+    println!(
+        "\n  nakamoto coefficient: >1/3 = {:?} entities, >1/2 = {:?} entities",
+        n33, n50
+    );
+
+    // ---- reorg ----------------------------------------------------------
+    let fork = head - 100;
+    let t2 = Instant::now();
+    let orphaned = l.apply_reorg(fork).expect("reorg");
+    let reorg_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    let after = l.network_participation();
+    println!(
+        "\n  reorg at height {fork}: orphaned {orphaned} duties in {reorg_ms:.1} ms",
+    );
+    println!(
+        "  participation after reorg: performed={} missed={} orphaned={}",
+        after.performed, after.missed, after.orphaned
+    );
+    match after.rate() {
+        Some(r) => println!("  settled participation rate = {:.4}%", r * 100.0),
+        None => println!("  settled participation rate = unknown"),
+    }
+    println!("  orphaned records retained, not deleted: ledger size {}", l.len());
+
+    // ---- refusal --------------------------------------------------------
+    // Finalise close to the (post-reorg) head, then try to reorg below it.
+    let new_head = l.chain_state.head();
+    l.chain_state.finalize(new_head - 50).expect("finalize");
+    match l.apply_reorg(new_head - 500) {
+        Ok(_) => println!("\n  ERROR: reorg past finality was allowed"),
+        Err(e) => println!("\n  reorg past finality correctly refused: {e}"),
+    }
+
+    println!("\nSUMMARY");
+    println!("  ingest throughput : {:.2} M duties/s", accepted as f64 / (ingest_ms / 1000.0) / 1e6);
+    println!("  replay            : idempotent, 0 growth");
+    println!("  reorg             : {orphaned} duties orphaned, evidence retained");
+    println!("  pending excluded  : {} duties held out of the denominator", after.pending);
 }
