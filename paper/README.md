@@ -3,7 +3,7 @@
 | File | Role |
 |---|---|
 | `furldb-whitepaper.tex` | **Canonical source.** LaTeX, A4, 11pt. |
-| `furldb-whitepaper.pdf` | Rendered PDF, 11 pages. |
+| `furldb-whitepaper.pdf` | Rendered PDF, 17 pages. |
 | `whitepaper-print.html` | Print-styled HTML used to produce the PDF in this environment. |
 | `build.sh` | Rebuild the PDF. |
 
@@ -50,7 +50,7 @@ replacing the PDF.
 ## Verifying the committed PDF
 
 ```bash
-# 11 pages, A4 (595 x 842 pt)
+# 17 pages, A4 (595 x 842 pt)
 python -c "
 import re
 d = open('furldb-whitepaper.pdf','rb').read()

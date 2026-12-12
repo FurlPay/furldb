@@ -29,10 +29,13 @@ else
     echo "Install TeX Live or tectonic, then re-run." >&2
     exit 1
   fi
+  HTML_URL=$(python3 -c "import pathlib; print(pathlib.Path('whitepaper-print.html').resolve().as_uri())")
+  OUT_PDF=$(python3 -c "import pathlib; print(pathlib.Path('furldb-whitepaper.pdf').resolve())")
+  TMPDIR=$(mktemp -d)
   "$MSEDGE" --headless=new --disable-gpu --no-pdf-header-footer \
-    --user-data-dir="$(mktemp -d)" \
-    --print-to-pdf="$(pwd)/furldb-whitepaper.pdf" \
-    "file://$(pwd)/whitepaper-print.html"
+    --user-data-dir="$TMPDIR" \
+    --print-to-pdf="$OUT_PDF" \
+    "$HTML_URL"
 fi
 
 echo "==> wrote furldb-whitepaper.pdf"

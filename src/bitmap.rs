@@ -20,8 +20,9 @@
 //!
 //! # Guarantees
 //!
-//! * A bit is set at most once per bitmap; setting it twice is a no-op, so
-//!   replay is idempotent at the storage layer as well as the ledger layer.
+//! * **States are exclusive.** Recording a state clears the other three, so a
+//!   duty is in exactly one bitmap at a time. Recording the same state twice is
+//!   a no-op, so replay is idempotent.
 //! * `count` uses `count_ones`, which compiles to `POPCNT` where available.
 
 /// A fixed-length bit vector.
@@ -62,6 +63,14 @@ impl Bitmap {
     pub fn set(&mut self, i: usize) {
         if i < self.len {
             self.words[i / 64] |= 1u64 << (i % 64);
+        }
+    }
+
+    /// Clear a bit.
+    #[inline]
+    pub fn clear(&mut self, i: usize) {
+        if i < self.len {
+            self.words[i / 64] &= !(1u64 << (i % 64));
         }
     }
 
@@ -142,10 +151,26 @@ impl ParticipationBitmaps {
         validator * self.slots + slot
     }
 
-    /// Record a state. Setting the same state twice is a no-op.
+    /// Set exactly one state for this `(validator, slot)`, clearing the others.
+    ///
+    /// # The bug this replaces
+    ///
+    /// The previous version only *set* the bit for the new state. A duty that
+    /// moved `Pending` → `Finalized` stayed set in both bitmaps, so
+    /// `for_validator` reported one duty as two — and `performed + pending`
+    /// exceeded the number of duties that validator actually had. A reorg that
+    /// moved a duty to `Orphaned` left it counted as performed as well, which is
+    /// precisely the error the four-bitmap design exists to prevent.
+    ///
+    /// States are now exclusive by construction: every call clears the other
+    /// three before setting its own.
     pub fn record(&mut self, validator: usize, slot: usize, state: crate::finality::Finality) {
         use crate::finality::Finality::*;
         let i = self.index(validator, slot);
+        self.missed.clear(i);
+        self.pending.clear(i);
+        self.orphaned.clear(i);
+        self.performed.clear(i);
         match state {
             Confirmed | Finalized => self.performed.set(i),
             Pending => self.pending.set(i),
@@ -155,9 +180,40 @@ impl ParticipationBitmaps {
 
     /// Record an explicit miss (the `Finality` enum carries no "missed" state
     /// because a missed duty never reaches a block).
+    ///
+    /// Clears the other states, so a slot that was `Pending` and is then
+    /// observed missed does not remain pending.
     pub fn record_miss(&mut self, validator: usize, slot: usize) {
         let i = self.index(validator, slot);
+        self.performed.clear(i);
+        self.pending.clear(i);
+        self.orphaned.clear(i);
         self.missed.set(i);
+    }
+
+    /// Which state this slot is in, if any. Useful for asserting exclusivity.
+    pub fn state_of(&self, validator: usize, slot: usize) -> Option<crate::finality::Finality> {
+        use crate::finality::Finality::*;
+        let i = self.index(validator, slot);
+        if self.performed.get(i) {
+            Some(Confirmed)
+        } else if self.missed.get(i) {
+            // A miss is a settled negative observation; `Confirmed` is the
+            // closest settlement class, and `record_miss` is the only writer.
+            Some(Confirmed)
+        } else if self.pending.get(i) {
+            Some(Pending)
+        } else if self.orphaned.get(i) {
+            Some(Orphaned)
+        } else {
+            None
+        }
+    }
+
+    /// Number of slots in any state. If states are exclusive, this is the number
+    /// of observations recorded.
+    pub fn observed(&self) -> u64 {
+        self.performed.count() + self.missed.count() + self.pending.count() + self.orphaned.count()
     }
 
     /// Participation counts for one validator.
@@ -271,5 +327,103 @@ mod tests {
         assert_eq!((performed, missed, pending, orphaned), (1, 1, 1, 1));
         // Validator 1 untouched.
         assert_eq!(p.for_validator(1), (0, 0, 0, 0));
+    }
+
+    // ---- Regression tests for non-exclusive state transitions ----
+    //
+    // The old `record` only set the new bit, so a duty that advanced through
+    // states was counted in every state it had ever occupied.
+
+    #[test]
+    fn pending_then_finalized_does_not_stay_pending() {
+        use crate::finality::Finality;
+        let mut p = ParticipationBitmaps::new(1, 8);
+        p.record(0, 3, Finality::Pending);
+        assert_eq!(p.for_validator(0), (0, 0, 1, 0));
+        p.record(0, 3, Finality::Finalized);
+        assert_eq!(
+            p.for_validator(0),
+            (1, 0, 0, 0),
+            "the duty must leave the pending bitmap when it finalises"
+        );
+        assert_eq!(p.observed(), 1, "one duty is one observation");
+    }
+
+    #[test]
+    fn pending_confirmed_finalized_sequence_ends_in_one_state() {
+        use crate::finality::Finality;
+        let mut p = ParticipationBitmaps::new(1, 8);
+        for state in [Finality::Pending, Finality::Confirmed, Finality::Finalized] {
+            p.record(0, 0, state);
+            assert_eq!(p.observed(), 1, "after {state:?}");
+        }
+        assert_eq!(p.for_validator(0), (1, 0, 0, 0));
+    }
+
+    #[test]
+    fn reorg_moves_a_performed_duty_out_of_performed() {
+        use crate::finality::Finality;
+        let mut p = ParticipationBitmaps::new(1, 8);
+        p.record(0, 5, Finality::Finalized);
+        assert_eq!(p.for_validator(0), (1, 0, 0, 0));
+        // The reorg orphans it. It must not be counted as performed any more.
+        p.record(0, 5, Finality::Orphaned);
+        assert_eq!(
+            p.for_validator(0),
+            (0, 0, 0, 1),
+            "an orphaned duty is not also a performed one"
+        );
+    }
+
+    #[test]
+    fn miss_clears_a_previous_pending() {
+        use crate::finality::Finality;
+        let mut p = ParticipationBitmaps::new(1, 8);
+        p.record(0, 1, Finality::Pending);
+        p.record_miss(0, 1);
+        assert_eq!(p.for_validator(0), (0, 1, 0, 0));
+        assert_eq!(p.observed(), 1);
+    }
+
+    #[test]
+    fn repeated_recording_is_idempotent() {
+        use crate::finality::Finality;
+        let mut p = ParticipationBitmaps::new(1, 8);
+        for _ in 0..5 {
+            p.record(0, 2, Finality::Finalized);
+        }
+        assert_eq!(p.for_validator(0), (1, 0, 0, 0));
+        assert_eq!(p.observed(), 1);
+    }
+
+    #[test]
+    fn observed_equals_distinct_slots_under_arbitrary_transitions() {
+        use crate::finality::Finality;
+        let mut p = ParticipationBitmaps::new(3, 16);
+        let mut touched = std::collections::HashSet::new();
+        let states = [
+            Finality::Pending,
+            Finality::Confirmed,
+            Finality::Finalized,
+            Finality::Orphaned,
+        ];
+        let mut seed = 7u64;
+        for _ in 0..2_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let v = (seed >> 33) as usize % 3;
+            let s = (seed >> 11) as usize % 16;
+            let st = states[(seed >> 5) as usize % 4];
+            if (seed >> 17) % 5 == 0 {
+                p.record_miss(v, s);
+            } else {
+                p.record(v, s, st);
+            }
+            touched.insert((v, s));
+        }
+        assert_eq!(
+            p.observed(),
+            touched.len() as u64,
+            "total set bits must equal distinct (validator, slot) pairs"
+        );
     }
 }

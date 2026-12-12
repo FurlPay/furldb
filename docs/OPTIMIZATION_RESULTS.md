@@ -4,6 +4,10 @@ Every number here was produced by `furldb bench-next` on the reference machine
 (Windows 11, 12 logical cores, 8 threads, `--release` + `lto = "fat"`). Nothing
 is estimated.
 
+> This is round 1: the scan kernel. Round 2 (ingest, the dictionary, and
+> incremental aggregation) is in
+> **[`OPTIMIZATION_ROUND2.md`](OPTIMIZATION_ROUND2.md)**.
+
 Reproduce:
 
 ```bash

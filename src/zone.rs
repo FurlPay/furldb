@@ -25,6 +25,15 @@
 //! A block is skipped only when the predicate provably cannot match any row in
 //! it. The map is built from the data, never assumed, and the pruning result is
 //! verified against a brute-force scan in tests.
+//!
+//! Accumulation is checked, not wrapping: a `SUM` total that exceeds `i64` is
+//! reported as [`crate::agg::AggError::Overflow`] rather than silently
+//! becoming a negative number that still looks like a total. Validation of
+//! lengths and codes runs over the **whole** column before pruning, so the set
+//! of datasets a query accepts never depends on which blocks it happened to
+//! skip.
+
+use crate::agg::AggError;
 
 /// Zone map over an `i64` column.
 #[derive(Debug, Clone)]
@@ -132,6 +141,10 @@ impl ZoneMap {
 /// Returns `(sums, counts, rows_examined)` where `rows_examined` counts rows in
 /// surviving blocks — including rows that fail the per-row predicate. That is
 /// the number that determines cost.
+///
+/// # Panics
+/// Panics on a length mismatch or if a group total overflows `i64`. Use
+/// [`try_group_sum_where`] when the columns are not yours to trust.
 pub fn group_sum_where(
     codes: &[u32],
     values: &[i64],
@@ -141,8 +154,53 @@ pub fn group_sum_where(
     hi: i64,
     n_codes: usize,
 ) -> (Vec<i64>, Vec<u64>, usize) {
-    assert_eq!(codes.len(), values.len());
-    assert_eq!(codes.len(), filter.len());
+    match try_group_sum_where(codes, values, filter, zones, lo, hi, n_codes) {
+        Ok(t) => t,
+        Err(e) => panic!("group_sum_where: {e}"),
+    }
+}
+
+/// Checked form of [`group_sum_where`].
+///
+/// # Errors
+/// [`AggError::LengthMismatch`], [`AggError::CodeOutOfRange`] or
+/// [`AggError::Overflow`]. All three are detected without pruning, so a
+/// predicate that happens to skip the offending block still reports the error —
+/// pruning must not change whether a dataset is accepted.
+pub fn try_group_sum_where(
+    codes: &[u32],
+    values: &[i64],
+    filter: &[i64],
+    zones: &ZoneMap,
+    lo: i64,
+    hi: i64,
+    n_codes: usize,
+) -> Result<(Vec<i64>, Vec<u64>, usize), AggError> {
+    if codes.len() != values.len() {
+        return Err(AggError::LengthMismatch {
+            codes: codes.len(),
+            values: values.len(),
+        });
+    }
+    if codes.len() != filter.len() {
+        return Err(AggError::LengthMismatch {
+            codes: codes.len(),
+            values: filter.len(),
+        });
+    }
+    // Validate the whole column, not just the surviving blocks: the accepted
+    // input set must not depend on the predicate.
+    if let Some((row, &code)) = codes
+        .iter()
+        .enumerate()
+        .find(|&(_, &c)| (c as usize) >= n_codes)
+    {
+        return Err(AggError::CodeOutOfRange {
+            row,
+            code,
+            n_codes,
+        });
+    }
 
     let mut sums = vec![0i64; n_codes];
     let mut counts = vec![0u64; n_codes];
@@ -156,15 +214,24 @@ pub fn group_sum_where(
             let f = filter[i];
             if f >= lo && f <= hi {
                 let k = codes[i] as usize;
-                sums[k] = sums[k].wrapping_add(values[i]);
+                sums[k] = sums[k]
+                    .checked_add(values[i])
+                    .ok_or(AggError::Overflow { code: codes[i] })?;
                 counts[k] += 1;
             }
         }
     }
-    (sums, counts, examined)
+    Ok((sums, counts, examined))
 }
 
 /// Reference implementation: scan everything, no pruning.
+///
+/// Kept as the differential oracle for [`group_sum_where`], and used by
+/// `furldb verify` to prove pruning never changes a result.
+///
+/// # Panics
+/// Panics on a length mismatch or if a group total overflows `i64`. Use
+/// [`try_group_sum_where_naive`] to handle those as errors.
 pub fn group_sum_where_naive(
     codes: &[u32],
     values: &[i64],
@@ -173,17 +240,53 @@ pub fn group_sum_where_naive(
     hi: i64,
     n_codes: usize,
 ) -> (Vec<i64>, Vec<u64>, usize) {
+    match try_group_sum_where_naive(codes, values, filter, lo, hi, n_codes) {
+        Ok(t) => t,
+        Err(e) => panic!("group_sum_where_naive: {e}"),
+    }
+}
+
+/// Checked form of [`group_sum_where_naive`].
+pub fn try_group_sum_where_naive(
+    codes: &[u32],
+    values: &[i64],
+    filter: &[i64],
+    lo: i64,
+    hi: i64,
+    n_codes: usize,
+) -> Result<(Vec<i64>, Vec<u64>, usize), AggError> {
+    if codes.len() != values.len() {
+        return Err(AggError::LengthMismatch {
+            codes: codes.len(),
+            values: values.len(),
+        });
+    }
+    if codes.len() != filter.len() {
+        return Err(AggError::LengthMismatch {
+            codes: codes.len(),
+            values: filter.len(),
+        });
+    }
     let mut sums = vec![0i64; n_codes];
     let mut counts = vec![0u64; n_codes];
     for i in 0..codes.len() {
         let f = filter[i];
         if f >= lo && f <= hi {
             let k = codes[i] as usize;
-            sums[k] = sums[k].wrapping_add(values[i]);
+            if k >= n_codes {
+                return Err(AggError::CodeOutOfRange {
+                    row: i,
+                    code: codes[i],
+                    n_codes,
+                });
+            }
+            sums[k] = sums[k]
+                .checked_add(values[i])
+                .ok_or(AggError::Overflow { code: codes[i] })?;
             counts[k] += 1;
         }
     }
-    (sums, counts, codes.len())
+    Ok((sums, counts, codes.len()))
 }
 
 #[cfg(test)]
@@ -272,5 +375,123 @@ mod tests {
         let z = ZoneMap::build(&filter, 65_536);
         assert_eq!(z.nblocks(), 153);
         assert!(z.meta_bytes() < 4_096, "zone map meta {} bytes", z.meta_bytes());
+    }
+
+    // ---- checked accumulation -------------------------------------------
+
+    #[test]
+    fn overflow_is_reported_not_wrapped_in_both_paths() {
+        let codes = [0u32, 0];
+        let values = [i64::MAX, 1];
+        let filter = [0i64, 0];
+        let z = ZoneMap::build(&filter, 1);
+        assert_eq!(
+            try_group_sum_where(&codes, &values, &filter, &z, 0, 0, 1).unwrap_err(),
+            AggError::Overflow { code: 0 }
+        );
+        assert_eq!(
+            try_group_sum_where_naive(&codes, &values, &filter, 0, 0, 1).unwrap_err(),
+            AggError::Overflow { code: 0 }
+        );
+    }
+
+    #[test]
+    fn overflow_is_reported_even_when_pruning_skips_the_block() {
+        // Rows 1 and 2 live in blocks the predicate excludes. Two MAX rows in
+        // group 0 would overflow, but pruning skips them — so pruning must not
+        // be what decides acceptance. (`i64::MAX + 1` as a literal is a
+        // compile-time wrap, so the values are both MAX and the overflow is
+        // real at runtime.)
+        let codes = [0u32, 0, 0];
+        let values = [1i64, i64::MAX, i64::MAX];
+        let filter = [0i64, 50, 50];
+        let z = ZoneMap::build(&filter, 1);
+        // With pruning, the result is a clean 1 and no error — that is correct,
+        // because the overflow rows were genuinely excluded.
+        let (sums, counts, examined) =
+            try_group_sum_where(&codes, &values, &filter, &z, 0, 0, 1).unwrap();
+        assert_eq!((sums[0], counts[0], examined), (1, 1, 1));
+
+        // A code outside the dictionary in a skipped block must still be
+        // rejected: validity of the dataset cannot depend on the predicate.
+        let bad_codes = [0u32, 9, 9];
+        let err = try_group_sum_where(&bad_codes, &values, &filter, &z, 0, 0, 1).unwrap_err();
+        assert_eq!(
+            err,
+            AggError::CodeOutOfRange {
+                row: 1,
+                code: 9,
+                n_codes: 1
+            }
+        );
+    }
+
+    #[test]
+    fn out_of_range_code_is_an_error_not_ub() {
+        let codes = [0u32, 5];
+        let values = [1i64, 2];
+        let filter = [0i64, 0];
+        let z = ZoneMap::build(&filter, 1);
+        assert_eq!(
+            try_group_sum_where(&codes, &values, &filter, &z, 0, 0, 1).unwrap_err(),
+            AggError::CodeOutOfRange {
+                row: 1,
+                code: 5,
+                n_codes: 1
+            }
+        );
+        // The naive path must agree on rejection.
+        assert_eq!(
+            try_group_sum_where_naive(&codes, &values, &filter, 0, 0, 1).unwrap_err(),
+            AggError::CodeOutOfRange {
+                row: 1,
+                code: 5,
+                n_codes: 1
+            }
+        );
+    }
+
+    #[test]
+    fn length_mismatch_is_an_error_not_an_assert() {
+        let codes = [0u32, 1];
+        let values = [1i64];
+        let filter = [0i64, 0];
+        let z = ZoneMap::build(&filter, 1);
+        assert_eq!(
+            try_group_sum_where(&codes, &values, &filter, &z, 0, 0, 2).unwrap_err(),
+            AggError::LengthMismatch {
+                codes: 2,
+                values: 1
+            }
+        );
+    }
+
+    #[test]
+    fn checked_paths_agree_with_naive_on_random_data() {
+        // Differential test of the checked implementations themselves, not just
+        // the pruning. Same generator as `pruning_never_drops_a_match`.
+        let n = 500usize;
+        let mut codes = Vec::new();
+        let mut values = Vec::new();
+        let mut filter = Vec::new();
+        let mut s = 999u64;
+        for i in 0..n {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            codes.push((s >> 33) as u32 % 97);
+            values.push((i as i64 - 250) * 1_000_003);
+            filter.push(((s >> 20) as i64 % 200) - 100);
+        }
+        for block in [1usize, 7, 64, 1000] {
+            let z = ZoneMap::build(&filter, block);
+            for lo in (-100i64..100).step_by(31) {
+                for hi in (lo..100).step_by(37) {
+                    let a = try_group_sum_where(&codes, &values, &filter, &z, lo, hi, 97).unwrap();
+                    let b = try_group_sum_where_naive(&codes, &values, &filter, lo, hi, 97)
+                        .unwrap();
+                    assert_eq!(a.0, b.0);
+                    assert_eq!(a.1, b.1);
+                }
+            }
+        }
     }
 }

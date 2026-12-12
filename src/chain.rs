@@ -22,6 +22,23 @@
 //! what we can read without adding an agent.
 
 /// Consensus family. Determines which duties exist, not which chain it is.
+///
+/// # Why the L2 and Avalanche variants exist
+///
+/// The first version mapped Base and Arbitrum to [`Consensus::AttestationPos`]
+/// and Avalanche to [`Consensus::BftCommittee`]. Both were wrong in a way that
+/// would have produced a plausible-looking but false participation number:
+///
+/// * An L2 rollup has no beacon-chain validator set. Its *sequencer* posts
+///   batches to L1; its finality is L1 settlement, not attestations. Reporting
+///   an "attestation rate" for Base was reporting a duty that does not exist.
+/// * Avalanche Snowman/Snowball is repeated random subsampling with
+///   probabilistic safety — not a CometBFT committee with prevote/precommit
+///   rounds. Calling it `BftCommittee` implied duties (prevote, precommit) that
+///   Avalanche never performs.
+///
+/// Each variant now names the duties it actually has, so
+/// `Chain::duty_kinds` cannot invent one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Consensus {
     /// Proof of work. No validators; miners produce blocks.
@@ -36,6 +53,27 @@ pub enum Consensus {
     NominatedPos,
     /// Delegated proof of stake with a fixed producer set (TRON SRs).
     DelegatedPos,
+    /// Optimistic rollup (Base, Arbitrum). The duties are sequencing and batch
+    /// posting, settled on L1 — **not** attestations.
+    OptimisticRollup,
+    /// Avalanche Snow* consensus: repeated random subsampling with
+    /// probabilistic finality. No prevote/precommit rounds.
+    AvalancheSnow,
+}
+
+impl Consensus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Consensus::ProofOfWork => "proof-of-work",
+            Consensus::AttestationPos => "attestation-pos",
+            Consensus::VotePos => "vote-pos",
+            Consensus::BftCommittee => "bft-committee",
+            Consensus::NominatedPos => "nominated-pos",
+            Consensus::DelegatedPos => "delegated-pos",
+            Consensus::OptimisticRollup => "optimistic-rollup",
+            Consensus::AvalancheSnow => "avalanche-snow",
+        }
+    }
 }
 
 /// The storage engine a production node uses for its state database.
@@ -57,7 +95,7 @@ pub enum NativeDb {
 }
 
 /// A supported chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Chain {
     Bitcoin,
     Ethereum,
@@ -100,12 +138,17 @@ impl Chain {
     pub fn consensus(self) -> Consensus {
         match self {
             Chain::Bitcoin => Consensus::ProofOfWork,
-            Chain::Ethereum | Chain::Base | Chain::Arbitrum => Consensus::AttestationPos,
+            Chain::Ethereum => Consensus::AttestationPos,
+            // Base and Arbitrum are optimistic rollups. They have sequencers
+            // and batch posters, not beacon-chain attesters.
+            Chain::Base | Chain::Arbitrum => Consensus::OptimisticRollup,
             Chain::Solana => Consensus::VotePos,
             Chain::CosmosHub => Consensus::BftCommittee,
             Chain::Polkadot => Consensus::NominatedPos,
             Chain::Tron => Consensus::DelegatedPos,
-            Chain::Avalanche => Consensus::BftCommittee,
+            // Avalanche Snow* is repeated random subsampling, not a CometBFT
+            // committee. Same mistake as the rollup mapping above.
+            Chain::Avalanche => Consensus::AvalancheSnow,
         }
     }
 
@@ -141,8 +184,17 @@ impl Chain {
     /// Bitcoin does not. This is not pedantry: a validator dashboard that shows
     /// Bitcoin "validators" with 0% participation is reporting a measurement it
     /// never took.
+    ///
+    /// Optimistic rollups return `false` for a different reason: Base and
+    /// Arbitrum have a *sequencer*, and its authority comes from the L1 bridge
+    /// contract, not from a stake-weighted validator set on the L2 itself.
+    /// Reporting an L2 "validator set" conflates the sequencer with a
+    /// consensus participant it is not.
     pub fn has_pos_validators(self) -> bool {
-        !matches!(self.consensus(), Consensus::ProofOfWork)
+        !matches!(
+            self.consensus(),
+            Consensus::ProofOfWork | Consensus::OptimisticRollup
+        )
     }
 
     /// Duty kinds that are meaningful on this chain.
@@ -172,14 +224,29 @@ impl Chain {
             Consensus::NominatedPos => &[DutyKind::BlockProposal, DutyKind::Backing],
             // TRON: Super Representatives produce blocks in rotation.
             Consensus::DelegatedPos => &[DutyKind::BlockProduced],
+            // Optimistic rollups: a sequencer orders transactions and a poster
+            // submits batches to L1. There is no attestation duty to miss, and
+            // inventing one is how a dashboard reports 0% for a chain that has
+            // no such role.
+            Consensus::OptimisticRollup => &[DutyKind::BatchPosted, DutyKind::BlockProposal],
+            // Avalanche: validators issue votes over subsampled peers and
+            // produce Snowman blocks. No prevote/precommit rounds exist, so
+            // those kinds are deliberately absent.
+            Consensus::AvalancheSnow => &[DutyKind::Vote, DutyKind::BlockProposal],
         }
     }
 
     /// Slots or blocks per day, used to turn a missed-duty count into a rate.
     ///
-    /// Ethereum: 7,200 slots/day at 12 s. Solana: ~432,000 slots/day at 400 ms.
-    /// Cosmos: ~10,800 blocks/day at 8 s. These are approximations for
-    /// denominator sizing only and are labelled as such.
+    /// Ethereum: 7,200 slots/day at 12 s. Solana: 432,000 slots/day at **200 ms**
+    /// (the slot time moved from 400 ms to 200 ms; 432,000 is the 200 ms figure —
+    /// at 400 ms it would be 216,000, and the original comment contradicted its
+    /// own arithmetic). Cosmos: ~10,800 blocks/day at 8 s.
+    ///
+    /// These are approximations for denominator sizing only and are labelled as
+    /// such. They are **not** protocol constants: a caller that needs an exact
+    /// denominator should derive it from observed cluster timing and the active
+    /// protocol version, because both change.
     pub fn nominal_slots_per_day(self) -> u64 {
         match self {
             Chain::Bitcoin => 144,          // 10-minute blocks
@@ -197,7 +264,7 @@ impl Chain {
 ///
 /// Deliberately not a single flat list applied to all chains — see
 /// [`Chain::duty_kinds`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DutyKind {
     /// Ethereum attestation (beacon committee).
     Attestation,
@@ -217,6 +284,8 @@ pub enum DutyKind {
     Backing,
     /// Solana leader slot (a proposal opportunity, distinct from a vote).
     LeaderSlot,
+    /// Optimistic-rollup batch submission to L1 (Base, Arbitrum).
+    BatchPosted,
 }
 
 impl DutyKind {
@@ -231,6 +300,7 @@ impl DutyKind {
             DutyKind::SyncCommittee => "sync-committee",
             DutyKind::Backing => "backing",
             DutyKind::LeaderSlot => "leader-slot",
+            DutyKind::BatchPosted => "batch-posted",
         }
     }
 }
@@ -270,6 +340,25 @@ mod tests {
     }
 
     #[test]
+    fn rollups_have_no_pos_validator_set() {
+        // Base and Arbitrum are secured by an L1 bridge and a sequencer, not by
+        // a stake-weighted validator set on the L2. Reporting one is a category
+        // error even though the chain does have duties (batch posting).
+        for c in [Chain::Base, Chain::Arbitrum] {
+            assert!(
+                !c.has_pos_validators(),
+                "{} has a sequencer, not a PoS validator set",
+                c.name()
+            );
+            assert!(
+                !c.duty_kinds().is_empty(),
+                "{} still has duties even without PoS validators",
+                c.name()
+            );
+        }
+    }
+
+    #[test]
     fn bitcoin_duty_list_has_no_voting() {
         let kinds = Chain::Bitcoin.duty_kinds();
         assert_eq!(kinds, &[DutyKind::BlockProduced]);
@@ -301,5 +390,105 @@ mod tests {
         assert_eq!(Chain::Bitcoin.native_db(), NativeDb::LevelDb);
         assert_eq!(Chain::Solana.native_db(), NativeDb::RocksDb);
         assert_eq!(Chain::Polkadot.native_db(), NativeDb::RocksDb);
+    }
+
+    // ---- Protocol-correctness tests ----
+    //
+    // These lock in the corrected consensus mappings. Before the fix, Base and
+    // Arbitrum were `AttestationPos` and Avalanche was `BftCommittee`, which
+    // meant a participation dashboard reported duties those chains never assign.
+
+    #[test]
+    fn rollups_are_not_beacon_attesters() {
+        for c in [Chain::Base, Chain::Arbitrum] {
+            assert_eq!(
+                c.consensus(),
+                Consensus::OptimisticRollup,
+                "{} is an L2 rollup, not a beacon chain",
+                c.name()
+            );
+            let kinds = c.duty_kinds();
+            assert!(
+                !kinds.contains(&DutyKind::Attestation),
+                "{} has no attestation duty",
+                c.name()
+            );
+            assert!(
+                !kinds.contains(&DutyKind::SyncCommittee),
+                "{} has no sync committee",
+                c.name()
+            );
+            assert!(
+                kinds.contains(&DutyKind::BatchPosted),
+                "{} settles by posting batches to L1",
+                c.name()
+            );
+        }
+    }
+
+    #[test]
+    fn avalanche_is_snow_not_a_cometbft_committee() {
+        assert_eq!(Chain::Avalanche.consensus(), Consensus::AvalancheSnow);
+        let kinds = Chain::Avalanche.duty_kinds();
+        // Snow* has no prevote/precommit rounds. Declaring them would let a
+        // validator be marked down for a duty Avalanche never assigns.
+        assert!(!kinds.contains(&DutyKind::Prevote));
+        assert!(!kinds.contains(&DutyKind::Precommit));
+        assert!(kinds.contains(&DutyKind::Vote));
+    }
+
+    #[test]
+    fn cometbft_chains_still_declare_prevote_and_precommit() {
+        // The fix must not have removed real duties from Cosmos.
+        assert_eq!(Chain::CosmosHub.consensus(), Consensus::BftCommittee);
+        let kinds = Chain::CosmosHub.duty_kinds();
+        assert!(kinds.contains(&DutyKind::Prevote));
+        assert!(kinds.contains(&DutyKind::Precommit));
+    }
+
+    #[test]
+    fn solana_slots_per_day_matches_its_stated_slot_time() {
+        // 432,000 slots/day is the 200 ms figure. The comment used to say
+        // 400 ms, which would be 216,000 — a self-contradicting constant.
+        // Derive the expectation from the number rather than restating it.
+        const SECONDS_PER_DAY: u64 = 86_400;
+        let slots = Chain::Solana.nominal_slots_per_day();
+        let slot_ms = SECONDS_PER_DAY * 1000 / slots;
+        assert_eq!(
+            slot_ms, 200,
+            "432,000 slots/day implies a 200 ms slot, not 400 ms"
+        );
+        assert_eq!(slots, 432_000);
+        // And the 400 ms reading is explicitly *not* what we return.
+        assert_ne!(slots, SECONDS_PER_DAY * 1000 / 400);
+    }
+
+    #[test]
+    fn every_consensus_variant_has_a_non_empty_duty_list() {
+        // A new Consensus variant that forgot its duty list would make
+        // `has_pos_validators` true while assigning nothing to miss.
+        for c in Chain::ALL {
+            assert!(
+                !c.duty_kinds().is_empty(),
+                "{} ({:?}) declares no duties",
+                c.name(),
+                c.consensus()
+            );
+        }
+    }
+
+    #[test]
+    fn no_chain_claims_attestations_unless_it_is_an_attestation_pos_chain() {
+        for c in Chain::ALL {
+            if c.duty_kinds().contains(&DutyKind::Attestation) {
+                assert_eq!(
+                    c.consensus(),
+                    Consensus::AttestationPos,
+                    "{} declares attestations but is {:?}",
+                    c.name(),
+                    c.consensus()
+                );
+            }
+        }
     }
 }

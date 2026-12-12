@@ -52,8 +52,10 @@
 <p class="abshead">ABSTRACT</p>
 <p>FurlPay's operational dashboard issues a small number of highly repetitive analytical queries against a growing table of stablecoin transfers. The dominant shape — group by a wallet address, sum a value, return the top twenty — takes 448 seconds in SQLite and 578 milliseconds in DuckDB at ten million rows. We present FurlDB, an independent analytical kernel written in Rust with no third-party dependencies, which answers the same query in <b>22.03&nbsp;ms</b> on the same class of hardware, and answers it in <b>0.181&nbsp;ms</b> when the aggregate is maintained rather than recomputed.</p>
 <p>The contribution is not a novel algorithm. It is a set of four ordinary decisions — dictionary-encoded columns, contiguous accumulators, thread-local partials, and linear-time selection — applied without the generality a multi-workload engine must pay for. We give the arithmetic that explains why 22&nbsp;ms is close to the physical limit for a scan of this size, and therefore why the sub-millisecond figure is only defensible as a statement about incremental maintenance.</p>
-<p>We then extend the engine to validator telemetry, because a payment system that cannot see consensus cannot tell whether a settlement is final. That extension required reading what validator nodes actually store: none of the nine networks surveyed uses a columnar engine for state, which is the evidence that a separate analytical projection is necessary rather than merely convenient. We report the resulting ledger at <b>5.99&nbsp;M duties/s</b> ingest, with idempotent replay, reorg rollback that retains orphaned evidence, and a participation rate that returns <i>unknown</i> rather than zero when nothing has settled.</p>
+<p>We then extend the engine to validator telemetry, because a payment system that cannot see consensus cannot tell whether a settlement is final. That extension required reading what validator nodes actually store: none of the nine networks surveyed uses a columnar engine for state, which is the evidence that a separate analytical projection is necessary rather than merely convenient. We report the resulting ledger at <b>3.87–5.99&nbsp;M duties/s</b> ingest, with idempotent replay, reorg rollback that retains orphaned evidence, and a participation rate that returns <i>unknown</i> rather than zero when nothing has settled. That range is a kernel measurement over a synthetic feed, not a claim about live ingestion.</p>
 <p>We also report, rather than suppress, a measurement error we made and corrected, a concurrency bug our own benchmark exposed, and four defects we found in the prior analysis that motivated the project.</p>
+<p>A second optimisation round, reported in Section&nbsp;6, attacked the paths that feed the scan rather than the scan itself. Profiling found that the dictionary — shared by both ingest and grouping — was the largest single cost in the engine and had never been measured. Its hash function was latency-bound at three cycles per byte (<b>33.62&nbsp;ns</b> for a 42-byte key, more than the entire CSV read for the same row); folding eight bytes per iteration with one multiply brought that to <b>3.82&nbsp;ns</b>, and replacing <code>std</code>'s hash map with an open-addressed index brought a lookup from <b>319&nbsp;ns</b> to <b>153&nbsp;ns</b>. Ingest is consequently <b>2.48×</b> faster and an incremental, replay-safe rollup is <b>8.6×</b> faster than recomputation. One optimisation in that round made ingest 20% <i>worse</i>; we report it and the reason, because the intuition behind it will otherwise be applied again.</p>
+<p>A third round, reported in Section&nbsp;9.1, found no performance to reclaim and instead found defects. Aggregation validated dictionary codes with a debug assertion and then indexed unchecked, which is undefined behaviour in a release build; three modules accumulated financial totals with <code>wrapping_add</code>; reorg replay rejected the replacement duties it existed to admit; and bitmap states were not mutually exclusive. All are fixed and differentially tested. We also correct, in this paper, our own earlier claim that the accumulator's <code>i64</code> range was sufficient: it holds 9.22&nbsp;ETH, and Ethereum's total supply exceeds it by ten orders of magnitude.</p>
 </div>
 
 <h2>1. Introduction</h2>
@@ -213,14 +215,109 @@ std::thread::scope(|s| {
 <p class="eq">31,624 ms × (10/4)<sup>1.779</sup> ≈ 31,624 × 5.11 ≈ 161,000 ms ≈ 161 s</p>
 <p>The reported figure is 448&nbsp;s, a factor of 2.8 above the prediction. Either a second threshold exists above four million rows, or that run saw a slower environment. <b>We regard this as unresolved</b> and document the command that would settle it. We did not run it here because it requires a 2.5&nbsp;GB database plus a multi-minute load on a host with 17&nbsp;GB free at 97% utilisation.</p>
 
-<h2>6. Why not a fork</h2>
+<h2>6. The second round: avoiding work instead of doing it faster</h2>
+<p>The first round ended at the memory-bandwidth floor. Section&nbsp;3 gives the arithmetic: 120&nbsp;MB of encoded data cannot be scanned in under 12&nbsp;ms at 10&nbsp;GB/s, and the measured 22&nbsp;ms was already within a factor of two of that. Further work on the kernel had no headroom. The strategic response was to stop optimising the scan and instead attack the paths that feed it — and, where possible, to avoid scanning at all.</p>
+<p>That reframing immediately produced a result we should have had from the start: <b>the dictionary was the largest single cost in the engine, and it had never been measured.</b> It sits on the path of both the scan and the CSV ingest, and both rounds had treated it as solved because dictionary encoding is the headline optimisation. Being the right idea does not make an implementation fast.</p>
+
+<h3>6.1 The hash was latency-bound, not bandwidth-bound</h3>
+<p>Profiling the streaming reader showed that of 505&nbsp;ms to ingest one million rows, 275&nbsp;ms was dictionary encoding of a <i>single</i> column, and 128&nbsp;ms of that was hashing.</p>
+<p>The cause is a microarchitectural detail. Textbook FNV-1a consumes one byte per iteration and each iteration contains a 64-bit multiply. On x86 a multiply has three cycles of <i>latency</i>, and the next iteration depends on the previous result, so the loop is latency-bound at approximately three cycles per byte — 126 cycles for a 42-byte address. Measured, that is <b>33.62&nbsp;ns per key</b>, which exceeds the entire CSV read <i>and</i> split for the same row.</p>
+<p>The replacement folds eight bytes per iteration into a word, then applies one multiply, breaking the per-byte dependency chain:</p>
+<pre><code>let mut chunks = bytes.chunks_exact(8);
+for c in &amp;mut chunks {
+    let w = u64::from_le_bytes(c.try_into().unwrap());
+    h = (h ^ w).wrapping_mul(PRIME);
+}
+for &amp;b in chunks.remainder() {
+    h = (h ^ b as u64).wrapping_mul(PRIME);
+}
+h ^= bytes.len() as u64;          // length mix, so "a" != "a\0"
+h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+h ^ (h &gt;&gt; 29)</code></pre>
+<table>
+<caption>Table 6. Cost of hashing one 42-byte dictionary key.</caption>
+<tr><th>Implementation</th><th class="n">ns per key</th></tr>
+<tr><td>Textbook FNV-1a, byte at a time</td><td class="n">33.62</td></tr>
+<tr><td>Chunked, eight bytes per iteration</td><td class="n"><b>3.82</b></td></tr>
+<tr><td><b>Speedup</b></td><td class="n"><b>8.8×</b></td></tr>
+</table>
+<p>This produces a <i>different</i> hash value from textbook FNV-1a. That is safe here and only here, and the reason is worth stating precisely because it would not generalise: the hash is never compared against an external implementation. The dictionary writes it and reads it back, and <code>persist::from_bytes</code> verifies stored hashes by recomputing them with the same function at load time. The on-disk format therefore carries its own magic (<code>FURLDIC1</code>) for versioning rather than relying on the hash being any particular function. Had the hash been part of an interchange format, this substitution would have been a compatibility break.</p>
+
+<h3>6.2 The index cost more than the hash it indexed</h3>
+<p>With hashing fixed, a lookup still took 189&nbsp;ns while the hash accounted for 54&nbsp;ns. The remaining 136&nbsp;ns was <code>std</code>'s <code>HashMap&lt;u64, Vec&lt;u32&gt;&gt;</code>: it re-hashes the <code>u64</code> key through <code>SipHash</code>, walks a control-byte group, and then dereferences a <code>Vec</code> bucket held in a separate allocation — two dependent cache misses per row, and the bucket exists only to hold a code we already have.</p>
+<p>The replacement is an open-addressed array of <code>u64</code> slots, indexed by bits of the hash already computed, where each slot stores the code <i>and</i> the top 32 bits of the hash:</p>
+<p class="eq">slot = (prefix(h) &lt;&lt; 32) | (code + 1)</p>
+<p>Storing the prefix means the common case — an occupied slot holding a different value — is resolved with a single load and no access into the value arena at all. Byte comparison remains the authority, so the index stays exact rather than probabilistic.</p>
+<table>
+<caption>Table 7. Dictionary lookup cost, 70,000 distinct keys, strided access.</caption>
+<tr><th>Structure</th><th class="n">ns per lookup</th></tr>
+<tr><td><code>HashMap&lt;u64, Vec&lt;u32&gt;&gt;</code>, <code>Vec&lt;String&gt;</code> values</td><td class="n">319</td></tr>
+<tr><td>Open-addressed <code>u32</code> slots</td><td class="n">181</td></tr>
+<tr><td>+ arena layout (<code>Vec&lt;u8&gt;</code> + <code>u32</code> offsets)</td><td class="n">174</td></tr>
+<tr><td>+ hash-prefix and length compare</td><td class="n"><b>153</b></td></tr>
+<tr><td><b>Speedup</b></td><td class="n"><b>2.1×</b></td></tr>
+</table>
+
+<h3>6.3 Two hypotheses that were wrong</h3>
+<p>We record these because both were plausible, both were written down before being tested, and both were falsified by measurement. The design changed as a result.</p>
+<p><b>Cache latency was not the cause.</b> The obvious explanation for a 300&nbsp;ns lookup is that the working set exceeds cache. It does not survive testing: a pure random walk over 560&nbsp;kB costs 11.9&nbsp;ns per operation on this machine; <code>encode</code> on eight hot keys costs 15.1&nbsp;ns; on eight <i>strided</i> keys, 16.6&nbsp;ns. Neither working-set size nor stride explained the cost, which scaled with the number of <i>distinct</i> keys — that is, with the comparison, not with memory latency.</p>
+<p><b>The arena layout did not fix the strided case.</b> Moving from <code>Vec&lt;String&gt;</code> to a flat byte arena left the strided measurement unchanged at approximately 300&nbsp;ns. The win came from the index and the prefix compare. The layout was retained because it removes 70,000 separate allocations and makes <code>heap_bytes</code> honest, but it is a smaller effect than we expected and is reported as such in Table&nbsp;7.</p>
+
+<h3>6.4 Streaming ingest</h3>
+<p><code>ingest::read_transfers_fast</code> reads in 1&nbsp;MB buffered chunks, splits each line into borrowed <code>&amp;[u8]</code> slices, accumulates a bounded batch into a byte arena, and flushes the arena through the four dictionaries once per batch. It allocates nothing per field and nothing per row for the dictionary columns.</p>
+<table>
+<caption>Table 8. CSV ingest, two million rows, 336 MB.</caption>
+<tr><th>Reader</th><th class="n">Time</th><th class="n">Throughput</th></tr>
+<tr><td><code>csv::read_transfers</code> + <code>encode_strings</code></td><td class="n">3,379 ms</td><td class="n">0.6 M rows/s</td></tr>
+<tr><td><code>ingest::read_transfers_fast</code></td><td class="n"><b>1,361 ms</b></td><td class="n"><b>1.5 M rows/s</b></td></tr>
+<tr><td><b>Speedup</b></td><td class="n"><b>2.48×</b></td><td class="n"></td></tr>
+</table>
+<p>The batch size was chosen by measurement rather than intuition. Throughput is flat between 65,536 and 262,144 rows per batch and degrades below that, because the per-batch overhead is paid too often; the default moved from 8,192 to 65,536 for a <b>1.11×</b> gain. This is a minor lever and is reported as minor.</p>
+
+<h3>6.5 An optimisation that made things worse</h3>
+<p><code>tx_hash</code> is high-cardinality — effectively one distinct value per row — so it had been left as a raw string column, on the reasoning that a dictionary of five million entries must cost more than five million strings. That reasoning had never been tested. Tested, it is wrong:</p>
+<table>
+<caption>Table 9. Representation of <code>tx_hash</code>, two million rows.</caption>
+<tr><th>Representation</th><th class="n">Time</th><th>Verdict</th></tr>
+<tr><td><code>Column::Str</code>, one <code>String</code> per row</td><td class="n"><b>1,163 ms</b></td><td>baseline</td></tr>
+<tr><td><code>Column::Dict</code>, one insert per row</td><td class="n">1,400 ms</td><td>20% <i>worse</i></td></tr>
+</table>
+<p>Every row becomes a hash insert with slot growth and arena reallocation, and at one distinct value per row the index never gets a hit: it is pure insert cost with no reuse. The allocation the encoding was meant to avoid is cheaper than the insert that replaces it. The change was reverted.</p>
+<p>We report this at length because the intuition behind it — <i>encoded is smaller, therefore faster</i> — is correct in aggregate and wrong per-operation, and it is exactly the kind of reasoning that gets re-applied elsewhere without a measurement to stop it.</p>
+
+<h3>6.6 Incremental aggregation</h3>
+<p><code>SumRollup</code> absorbs ten million rows once and answers in 0.18&nbsp;ms, which is the right shape for a nightly refresh and the wrong shape for a live feed where a hundred small batches must not each pay a full rebuild. <code>IncrementalRollup</code> applies each batch idempotently: a batch carries an id and a content hash, so a replay is detected and skipped, and a reused id with different content is reported as a conflict rather than applied.</p>
+<table>
+<caption>Table 10. Maintained aggregate update paths, 10M rows in 100 batches, 50,000 groups.</caption>
+<tr><th>Path</th><th class="n">p50</th><th>Replay-safe</th></tr>
+<tr><td>Replace, recompute per batch</td><td class="n">916 ms</td><td>yes, by construction</td></tr>
+<tr><td>Delta, append with no dedupe</td><td class="n"><b>14.9 ms</b></td><td><b>no</b> — doubles</td></tr>
+<tr><td>Versioned, idempotent</td><td class="n"><b>107 ms</b></td><td>yes</td></tr>
+</table>
+<p>All three paths are asserted to agree on every one of the 50,000 groups. The benchmark also asserts that replaying a batch leaves the versioned rollup unchanged while the delta path doubles (200 → 400), and that dropping the last batch equals recomputing without it. The delta path is 6.9× faster again but is unsafe; it is measured to show the floor, not offered as a path.</p>
+<p>Making the guard affordable took four iterations: the batch hash initially cost 128&nbsp;ms per ten million rows, four times the aggregation it guarded. Four independent accumulator lanes broke the multiply-latency chain that made a single accumulator serial, bringing it to 21.3&nbsp;ms. This hash is a <b>change detector, not a cryptographic digest</b>: an adversary who controls batch contents can construct a collision, which would let a modified batch be treated as a replay. That is acceptable for a trusted ingest path and is documented as unacceptable for an untrusted one.</p>
+
+<h3>6.7 Rejected on measurement</h3>
+<p>Three further approaches were built and discarded rather than tuned:</p>
+<ul>
+<li><b>Sort-based blocked aggregation.</b> Sorting each 65,536-row chunk cost <b>224&nbsp;ms</b> against 22&nbsp;ms for the single-threaded baseline, and remained slower at one million groups. The premise — that the 400&nbsp;kB accumulator spills cache — was independently falsified: the kernel is linear from one to forty million rows with no cliff, so the accumulator genuinely is resident.</li>
+<li><b>Tile-stealing worker pool.</b> Sixty-one interleaved rounds left all three parallel variants within 2% of each other (11.07 / 10.93 / 11.18&nbsp;ms). Not separable from noise, so no claim is made.</li>
+<li><b>Parallel merge optimisation.</b> The merge phase is 0.32–0.57&nbsp;ms of an 11–15&nbsp;ms parallel run — two to four percent. Not worth pursuing.</li>
+</ul>
+
+<h3>6.8 Measurement conditions, stated plainly</h3>
+<p>Noise on the reference machine exceeds most of the effects in this section. The same binary has produced 10.56&nbsp;ms and 34.53&nbsp;ms for identical work. Two responses were adopted.</p>
+<p>First, <code>measure::interleaved</code> runs variants A, B, A, B… after one untimed warm-up, and refuses to call a difference real unless the gap exceeds the larger of the two spreads. Results that were not separable are reported as such rather than rounded into a win.</p>
+<p>Second, numbers are re-taken when the machine is quiet. This matters enough to state as a limitation: the final ingest figures in Table&nbsp;8 were taken with 1.6&nbsp;GB of 15.4&nbsp;GB free, and the same two-million-row measurement was observed at both 1,361&nbsp;ms and 1,977&nbsp;ms on the same binary under different memory pressure. The <i>ratio</i> (2.2–2.8×) is stable across both; the absolute milliseconds are not. We treat the ratio as the result and the milliseconds as indicative, and we have not run the 10M–1B-row sweep or hardware performance counters that the plan called for, because a host with 1.6&nbsp;GB free cannot run it and extrapolations are not measurements.</p>
+
+<h2>7. Why not a fork</h2>
 <p>The obvious strategy is to fork DuckDB and specialise its execution engine. We cloned DuckDB at commit <code>bdceff3c</code> (11 December 2026) and read the optimiser before writing any code. What we found decides the question.</p>
 <p><code>src/optimizer/group_by_top_key.cpp</code> rewrites exactly Q4's shape. For a GROUP BY with an ORDER BY on an aggregate and a small LIMIT, it pushes a top-<i>k</i> filter into the scan, keeping at most <code>MAX_TOP_KEYS = 10000</code> distinct keys per thread, and applies a dynamic filter so rows outside the local top-<i>k</i> are discarded before aggregation.</p>
 <p>Independently, <code>src/execution/aggregate/</code> contains <code>physical_perfecthash_aggregate.cpp</code> (perfect hashing for low-cardinality keys), <code>physical_partitioned_aggregate.cpp</code> with radix partitioning, and <code>radix_ht_adaptivity.cpp</code> (adaptive partitioning).</p>
 <p>Partial aggregation, parallel local top-<i>k</i>, radix partitioning and adaptive partitioning are therefore <i>already upstream</i>. A fork that added them would gain nothing. This is the strongest available argument against the fork strategy, and it is why FurlDB is an independent implementation: not to reimplement DuckDB's optimiser, but to avoid the per-row indirection that a general-purpose engine must pay and a single-workload kernel need not.</p>
 <p>Two further facts, read from source rather than documentation, are worth recording: the vector size is 2048 (<code>common/vector_size.hpp</code>) and the Parquet row-group default is 122,880 (<code>storage/storage_info.hpp</code>).</p>
 
-<h2>7. Blockchain and validator intelligence</h2>
+<h2>8. Blockchain and validator intelligence</h2>
 <p>A payment engine that cannot see consensus cannot tell whether a settlement is final. Extending FurlDB to validator telemetry was therefore not a feature addition but a correctness requirement: an analytical total that includes a transfer later orphaned by a reorg is wrong, and no amount of query speed repairs it.</p>
 
 <h3>7.1 What validator nodes actually run</h3>
@@ -293,8 +390,8 @@ std::thread::scope(|s| {
 <p>Ingestion is idempotent by construction: a duty's identity is a hash of (chain, validator, kind, height, epoch), deliberately excluding the observation timestamp, so a retry with a fresh timestamp is recognised as the same duty. A full replay of the feed leaves the ledger byte-identical.</p>
 <p>Participation returns <code>Option&lt;f64&gt;</code>, not <code>f64</code>. When nothing has settled it yields <code>None</code>, so a dashboard cannot render “0%” for a measurement it never took. That distinction has cost more production dashboards their credibility than any performance bug in this paper.</p>
 
-<h2>8. Correctness</h2>
-<p>A faster engine that returns wrong financial numbers is a failed project. The test suite contains 53 tests; the load-bearing ones are differential.</p>
+<h2>9. Correctness</h2>
+<p>A faster engine that returns wrong financial numbers is a failed project. The test suite contains 154 tests; the load-bearing ones are differential.</p>
 <ul>
 <li>The parallel kernel is asserted equal to the single-threaded kernel at 1, 2, 3, 5, 8 and 12 threads — including non-divisible thread counts, where slice-boundary bugs live.</li>
 <li>Σ counts = rows, so no row is dropped or double-counted.</li>
@@ -306,9 +403,20 @@ std::thread::scope(|s| {
 <li>A rewind is asserted to demote <code>Confirmed</code> to <code>Pending</code>, and to remove the demoted duty from the participation denominator.</li>
 <li>A duty kind that does not exist on a chain is rejected at ingest rather than stored, so a mis-mapped adapter fails loudly.</li>
 </ul>
-<p>The payment accumulator uses <code>wrapping_add</code> rather than checked addition. This is a deliberate choice with a stated precondition: sums of minor-unit amounts at FurlPay's scale stay inside 2<sup>63</sup>, and silent wraparound in a ledger is unacceptable, so the invariant must be enforced at ingest by a range check. It is not yet implemented, and Section&nbsp;10 says so. The validator ledger does not have this exposure: it counts duties, not money.</p>
+<h3>9.1 The third round: the accumulator was wrong</h3>
+<p>Rounds one and two made the kernel faster. Round three made it not wrong, and it began with a correction to this paper. An earlier draft stated that the payment accumulator used <code>wrapping_add</code> deliberately, that sums at FurlPay's scale stay inside 2<sup>63</sup>, and that a range guard at ingest would enforce the invariant. That was wrong on every count, and the failure is worth recording because it is the failure mode this project is most exposed to: a plausible sentence about an invariant that nobody had checked.</p>
+<p>The invariant does not hold. <code>i64</code> holds 2<sup>63</sup>−1 ≈ 9.22 × 10<sup>18</sup>, so at eighteen decimals the largest representable ETH amount is <b>9.22 ETH</b>. Ten ETH in wei is 10<sup>19</sup> and does not fit; Ethereum's total supply overflows by 1.3 × 10<sup>10</sup>. <code>Amount::from_whole(10, Asset::Eth)</code> returns <code>None</code> today. ERC-20 mandates <code>uint256</code> for <code>value</code>, <code>balanceOf</code> and <code>totalSupply</code>, so this is the standard's declared range and not an edge case. Six-decimal stablecoins, Bitcoin and Solana fit comfortably; eighteen-decimal assets do not.</p>
+<p>Four defects were fixed.</p>
+<ul>
+<li><b>Release-mode undefined behaviour.</b> <code>group_sum_single</code> validated dictionary codes with <code>debug_assert!</code> and then indexed with <code>get_unchecked</code>. The assertion compiles out in release, so a caller passing an out-of-range code obtained undefined behaviour from a safe public function. Validation now runs as an <i>O</i>(rows) pre-scan in every profile. A second defect was found while fixing it: the padded path built <code>&amp;mut [i64]</code> over a <code>Vec&lt;u64&gt;</code> allocation, creating two aliasing mutable views. It now uses two separate vectors with a padding gap, which is what the measurement was trying to express.</li>
+<li><b>Wrapping accumulators.</b> <code>agg.rs</code>, <code>rollup.rs</code> and <code>zone.rs</code> all used <code>wrapping_add</code> on financial totals. Every accumulator is now checked, with a typed error naming the offending group. The measured cost is within noise: <code>checked_add</code> lowers to a conditional jump that is never taken, and an isolated probe over ten million rows put wrapping at 13.66–17.44&nbsp;ms and checked at 13.23–22.38&nbsp;ms across five rounds. An earlier “6%” figure quoted in an intermediate note was a single sample and did not survive repetition.</li>
+<li><b>Reorg replay rejected valid replacement duties.</b> The ledger keyed duties on a caller-supplied <code>u64</code>; after a reorg orphaned a duty its key remained in the seen-set, so a duty on the replacement branch at the same height was rejected as a duplicate — precisely the duties a reorg exists to admit. Duties are now identified by <code>(chain, validator, kind, height, epoch, branch)</code>, and orphaning removes the key.</li>
+<li><b>Bitmap states were not exclusive.</b> A duty could be recorded as both performed and orphaned. Transitions now clear the other states, and a test asserts that the total number of set bits equals the number of distinct (validator, slot) pairs under arbitrary transition sequences.</li>
+</ul>
+<p>Two performance results from this round are recorded because both were rejections. Adding a height index to find the reorg tail regressed ingest from 212–288&nbsp;ns/duty to 918&nbsp;ns/duty; measuring the index in isolation gave 87&nbsp;ns/op for a <code>BTreeMap</code> and 84&nbsp;ns/op for a flat <code>Vec&lt;Vec&lt;usize&gt;&gt;</code>, either of which was 45% of ingest. Both were discarded in favour of an invariant: records arrive in non-decreasing height order, so the reorg tail is a <code>partition_point</code> at 0.003&nbsp;ms and no per-row cost. The second is the query that motivated the whole index. <code>participation()</code> scanned every record and took 5,136,629&nbsp;ns over four million duties. It now reads four counters and takes <b>1.5&nbsp;ns</b>, because the query stopped scanning rather than because anything got faster.</p>
+<p>The honest summary of the checked-arithmetic work is that it makes the engine <i>fail loudly</i> on eighteen-decimal assets where it previously lied. It does not make the engine able to hold those values. A 128-bit accumulator would, with 1.7 × 10<sup>20</sup> ETH of headroom, and the open question is cache residency: a <code>Vec&lt;i128&gt;</code> is 800&nbsp;kB at fifty thousand groups and 16&nbsp;MB at a million. That must be measured before it is adopted, for the reason the second round taught.</p>
 
-<h2>9. Threats to validity</h2>
+<h2>10. Threats to validity</h2>
 <p>We would rather state these than have a reader discover them.</p>
 <p><b>Cross-engine figures use different harnesses.</b> The DuckDB and SQLite numbers in Table&nbsp;1 come from the project's Node harness; FurlDB's come from its own CLI. They share data distribution and query semantics, but not process, warm-up protocol or measurement code. A 26× gap is far outside plausible harness noise, but the ratios should be read as order-of-magnitude until all three run under one harness.</p>
 <p><b>All figures are warm-cache.</b> The first pass over a 120&nbsp;MB working set pays disk reads.</p>
@@ -319,30 +427,37 @@ std::thread::scope(|s| {
 <p><b>The validator workload is synthetic.</b> Table&nbsp;10 reports a generated Ethereum-shaped duty feed with a per-validator miss rate between 0.5% and 4.4%. It measures ledger mechanics — deduplication, finality transitions, reorg rollback — and says nothing about how a real beacon chain's duty distribution is shaped, nor about the cost of ingesting from a live node. No adapter has been run against a real client.</p>
 <p><b>No node integration exists.</b> FurlDB cannot yet read LevelDB, RocksDB, Pebble, MDBX or bbolt. The validator layer consumes records supplied by a caller. The distance between this and “attach to a validator and report” is the largest gap in the validator work, and it is a reader's job to notice it.</p>
 
-<h2>10. Limitations and non-goals</h2>
+<h2>11. Limitations and non-goals</h2>
 <p>FurlDB is a kernel, not a database, and the distinction is load-bearing.</p>
 <ul>
 <li><b>No SQL parser.</b> Queries are Rust calls.</li>
 <li><b>No transactions, no write-ahead log, no durability, no recovery.</b> It is an in-memory analytical kernel and must never be the system of record. SQLite remains FurlPay's transactional authority.</li>
 <li><b>No Parquet reader.</b> Ingest is CSV or the synthetic generator.</li>
 <li><b>No approximate algorithms.</b> No HyperLogLog, no Count-Min Sketch, no t-digest. Every returned number is exact. Approximate fast paths are planned as a separately labelled API, because a sketch result rendered as an exact count is a falsehood with a decimal point.</li>
-<li><b>No integer-overflow guard at ingest.</b> See Section&nbsp;8.</li>
+<li><b>Money is <code>i64</code> minor units, which cannot hold eighteen-decimal assets.</b> The limit is 9.22&nbsp;ETH, and Ethereum's total supply exceeds it by 1.3 × 10<sup>10</sup>. Every accumulator is checked, so this is now a reported error rather than a wrapped negative number, but it remains a limit. See Section&nbsp;9.1.</li>
+<li><b>The dictionary arena uses <code>u32</code> offsets.</b> Past 4&nbsp;GiB of concatenated values — about 102 million distinct 42-byte addresses — the offsets wrap and lookups return the wrong bytes <i>silently</i>, with no panic. A unit test constructs the wrapped state and demonstrates it. It is unreachable at the reference workload and latent beyond it; fixing it changes the on-disk dictionary format, which is a separate decision.</li>
 <li><b>No concurrency story beyond parallel scans.</b> Write concurrency is out of scope until the engine has a write path at all.</li>
 <li><b>No reader for any node database.</b> Not LevelDB, RocksDB, Pebble, MDBX or bbolt. The validator layer takes records from a caller, so the chain table in Section&nbsp;7 describes what <i>would</i> be read, not what is read today.</li>
 <li><b>No live validator integration.</b> No adapter has been run against a running beacon node, validator client, or RPC endpoint.</li>
 </ul>
 
-<h2>11. Future work</h2>
-<p>In rough priority order: a Parquet reader with predicate pushdown, since the current ingest path is the least realistic part of the system; a read-only adapter for at least one node database, to convert the chain table from documentation into an integration; an exact integer-overflow guard at ingest; a high-cardinality benchmark variant to characterise where the design stops winning; and a unified harness running SQLite, DuckDB and FurlDB under one protocol to retire the caveat in Section&nbsp;9.</p>
+<h2>12. Future work</h2>
+<p>Section&nbsp;6 moved the bottleneck, and the priorities moved with it.</p>
+<p><b>Storage for <code>tx_hash</code>.</b> It is 42% of ingest (494&nbsp;ms of 1,163&nbsp;ms) and the dictionary encoding that was supposed to fix it made things worse. The right answer is probably not a dictionary at all but a fixed-width representation: a 32-byte hash does not need a <code>String</code>, and storing it as <code>[u8; 32]</code> removes both the allocation and the variable-length comparison. This is a schema change rather than an optimisation, and it must be measured before adoption — the round-2 experience is that the obvious optimisation was wrong, and this one is equally obvious.</p>
+<p><b>Validator participation counters</b> were the largest untouched <i>O</i>(n) path in the engine, and Section&nbsp;9.1 records them as closed: <code>participation</code> now reads four incremental counters instead of scanning four million records, and the query that took 5.14&nbsp;ms takes 1.5&nbsp;ns.</p>
+<p><b>A query planner.</b> The access paths exist — zone maps, <code>CodeIndex</code>, <code>KeyIndex</code>, maintained aggregates, a result cache — but nothing chooses between them; today the caller picks. A planner that selects an access path, and that refuses to scan when a maintained aggregate or a cache hit can answer, is the item that matches the original thesis: the fastest query is the one that does not execute.</p>
+<p>Beyond those, and in the order this project would take them: a 128-bit accumulator, measured for cache residency before adoption, since it is the only item on the list that repairs a wrong answer rather than adding a capability; a column persistence format with a manifest, so that zone maps survive a process and a restart does not require re-ingest; snapshot and restore for the maintained aggregate, which is the product's entire value proposition and currently cannot be checkpointed; a Parquet reader with predicate pushdown, as an import and export boundary rather than the native format, because Parquet's dictionary is per row group and the engine depends on one global code space; a read-only adapter for at least one node database, to convert the chain table from documentation into an integration; a high-cardinality benchmark variant to characterise where the design stops winning; and a unified harness running SQLite, DuckDB and FurlDB under one protocol to retire the caveat in Section&nbsp;10.</p>
 <p>We are deliberately not prioritising approximate aggregation. For a dashboard, 0.8% error on a distinct-wallet count is invisible; for a reconciliation report it is not, and an engine that returns both without distinguishing them is worse than one that returns neither.</p>
 
-<h2>12. Conclusion</h2>
-<p>FurlDB answers FurlPay's dominant analytical query in 22.03&nbsp;ms at ten million rows, against 578&nbsp;ms for DuckDB and 448&nbsp;s for SQLite, using four ordinary techniques and no dependencies. It answers the same query in 0.181&nbsp;ms when the aggregate is maintained, and we are explicit that this second number measures incremental maintenance rather than scan speed. It ingests validator duties at 5.99&nbsp;M/s with idempotent replay and reorg-safe participation.</p>
+<h2>13. Conclusion</h2>
+<p>FurlDB answers FurlPay's dominant analytical query in 22.03&nbsp;ms at ten million rows, against 578&nbsp;ms for DuckDB and 448&nbsp;s for SQLite, using four ordinary techniques and no dependencies. It answers the same query in 0.181&nbsp;ms when the aggregate is maintained, and we are explicit that this second number measures incremental maintenance rather than scan speed. It ingests validator duties at 3.87–5.99 million per second depending on run, with idempotent replay and reorg-safe participation; that range is a kernel measurement over a synthetic feed, and is not evidence that a live Ethereum epoch ingests in any particular wall-clock time, since no adapter has been run against a node.</p>
 <p>The engineering conclusion we consider most transferable is negative: for this workload, a fork of a mature engine has little to offer, because the specialisations a fork would add are already present upstream. The available win was not a better optimiser. It was the removal of per-row indirection that generality requires and a single-workload kernel does not.</p>
-<p>The second conclusion is about scope. Every production node we surveyed stores state in an LSM tree, a B+tree, or flat files, and none of them can answer “which validators missed duties last epoch” without a scan. The case for an analytical projection beside the node is therefore structural, not a preference — and the same argument that rules out replacing the node's database also rules out pretending the projection is a database. FurlDB is a kernel. Its credibility depends on continuing to say so.</p>
+<p>A second conclusion emerged from the second round and was less comfortable. The dictionary had been treated as solved for two rounds because dictionary encoding is the headline idea — and it was, in fact, the slowest thing in the engine. The hash function ran at three cycles per byte because of a multiply-latency chain, and the index behind it paid two cache misses to look up a value that was already a 32-bit integer. Both were invisible without a profile and both were easily fixed once seen. <i>Being right about the architecture does not make the implementation fast, and the parts of a design that are conceptually correct are exactly the parts least likely to be measured.</i></p>
+<p>The third conclusion is about scope. Every production node we surveyed stores state in an LSM tree, a B+tree, or flat files, and none of them can answer “which validators missed duties last epoch” without a scan. The case for an analytical projection beside the node is therefore structural, not a preference — and the same argument that rules out replacing the node's database also rules out pretending the projection is a database. FurlDB is a kernel. Its credibility depends on continuing to say so.</p>
+<p>The fourth conclusion is the one we would most want a reader to carry away, and it is not flattering. For three rounds this paper asserted that the payment accumulator's <code>i64</code> range was sufficient, that the invariant would be enforced at ingest, and that a range check was a pending task rather than an open defect. None of that had been checked. When it was checked, the limit turned out to be 9.22&nbsp;ETH — a number small enough that a single dashboard tile would exceed it. The lesson is not that <code>i64</code> was the wrong width; that is arithmetic. The lesson is that a sentence about an invariant reads exactly like a sentence about a fact, and prose does not fail tests. Everything in Section&nbsp;9.1 was already wrong when the earlier draft described it as a design choice.</p>
 
 <h2>Availability</h2>
-<p class="avail">Source, tests and benchmark harness: <a href="https://github.com/FurlPay/furldb">github.com/FurlPay/furldb</a>. Every figure in this paper is reproducible with <code>furldb bench</code>, <code>furldb bench-index</code> and <code>furldb validator-bench</code> on the stated hardware; <code>furldb chains</code> prints the capability table in Section&nbsp;7.</p>
+<p class="avail">Source, tests and benchmark harness: <a href="https://github.com/FurlPay/furldb">github.com/FurlPay/furldb</a>. Every figure in this paper is reproducible with <code>furldb bench</code>, <code>furldb bench-index</code>, <code>furldb bench-ingest</code>, <code>furldb bench-rollup</code> and <code>furldb validator-bench</code> on the stated hardware; <code>furldb chains</code> prints the capability table in Section&nbsp;8. The round-2 and round-3 records, including the rejected approaches and the measurements that came out negative, are in <code>docs/OPTIMIZATION_ROUND2.md</code> and <code>docs/OPTIMIZATION_ROUND3.md</code>. A severity-ordered survey of what the engine still cannot do is in <code>docs/GAP_ANALYSIS.md</code>.</p>
 
 </body>
 </html>
