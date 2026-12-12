@@ -30,7 +30,8 @@
 \newcommand{\us}{\,$\mu$s}
 
 \title{\bfseries FurlDB\\[0.3em]
-\large A Pure-Rust Columnar Analytics Kernel for Payment-Scale Workloads}
+\large A Pure-Rust Analytical Kernel for Payments,\\
+\large Blockchain and Validators}
 \author{FurlPay Engineering}
 \date{12 December 2026}
 
@@ -54,9 +55,20 @@ partials, and linear-time selection --- applied without the generality a
 multi-workload engine must pay for. We give the arithmetic that explains why
 22\,ms is close to the physical limit for a scan of this size, and therefore why
 the sub-millisecond figure is only defensible as a statement about incremental
-maintenance. We also report, rather than suppress, a measurement error we made
-and corrected, and four defects we found in the prior analysis that motivated
-the project.
+maintenance.
+
+We then extend the engine to validator telemetry, because a payment system that
+cannot see consensus cannot tell whether a settlement is final. That extension
+required reading what validator nodes actually store: none of the nine networks
+surveyed uses a columnar engine for state, which is the evidence that a separate
+analytical projection is necessary rather than merely convenient. We report the
+resulting ledger at \textbf{5.99\,M duties/s} ingest, with idempotent replay,
+reorg rollback that retains orphaned evidence, and a participation rate that
+returns \emph{unknown} rather than zero when nothing has settled.
+
+We also report, rather than suppress, a measurement error we made and corrected,
+a concurrency bug our own benchmark exposed, and four defects we found in the
+prior analysis that motivated the project.
 \end{abstract}
 
 \section{Introduction}
@@ -404,11 +416,166 @@ recording: the vector size is 2048
 (\code{common/vector\_size.hpp}) and the Parquet row-group default is 122{,}880
 (\code{storage/storage\_info.hpp}).
 
+\section{Blockchain and validator intelligence}
+\label{sec:validator}
+
+A payment engine that cannot see consensus cannot tell whether a settlement is
+final. Extending FurlDB to validator telemetry was therefore not a feature
+addition but a correctness requirement: an analytical total that includes a
+transfer later orphaned by a reorg is wrong, and no amount of query speed
+repairs it.
+
+\subsection{What validator nodes actually run}
+
+Before claiming FurlDB can serve validator analytics, we established what a node
+is already running, so that we know what can be read and what would be added.
+Table~\ref{tab:chains} summarises the survey; sources and caveats are in
+\code{docs/BLOCKCHAIN\_STORAGE\_RESEARCH.md}.
+
+\begin{table}[h]
+\centering
+\caption{State storage in production node clients. Bulk block data is omitted
+except where it is the primary store.}
+\label{tab:chains}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Network & Client & State database \\
+\midrule
+Bitcoin & Bitcoin Core & LevelDB (chainstate, block index) \\
+Ethereum & Geth & PebbleDB (LevelDB via \code{-{}-db.engine}) \\
+Ethereum & Erigon, Reth & MDBX \\
+Ethereum & Prysm / Teku & bbolt / RocksDB (consensus client) \\
+Solana & Agave & RocksDB (BlockStore, AccountsDB) \\
+Cosmos Hub & CometBFT + SDK & LevelDB or RocksDB + IAVL \\
+Polkadot & Substrate & RocksDB \\
+TRON & java-tron & LevelDB \\
+Avalanche & AvalancheGo & LevelDB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Not one of them is columnar.} Every production node uses an LSM tree
+(LevelDB, RocksDB, Pebble), a B+tree (MDBX, bbolt), or flat files. That is the
+correct choice for their workload --- high-rate point reads and writes of state
+roots, accounts and block bodies --- and the wrong choice for ``rank 50{,}000
+validators by missed duties over thirty epochs'', which is a scan and an
+aggregation.
+
+This is the evidence that a separate analytical projection is \emph{necessary}
+rather than merely convenient. It also fixes the posture: FurlDB attaches
+read-only or receives telemetry, and never writes to a node's database. A
+validator's state store is written by the client, in the client's format, under
+the client's consistency rules.
+
+\subsection{Chains disagree about what a duty is}
+
+A schema that gives every chain ``validators'' and ``attestations'' is wrong on
+the first chain it meets. Bitcoin has no proof-of-stake validators at all;
+Solana emits a vote transaction per slot; Cosmos signs prevotes and precommits;
+Polkadot nominates as well as validates.
+
+FurlDB therefore encodes the differences instead of flattening them.
+\code{Chain::duty\_kinds()} returns what is meaningful per chain, and analytics
+intersect with it before dividing:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Chain & Consensus & Duties that exist \\
+\midrule
+Bitcoin & proof of work & block produced \\
+Ethereum & attestation PoS & attestation, proposal, sync committee \\
+Solana & vote PoS & vote, leader slot \\
+Cosmos & BFT committee & prevote, precommit, proposal \\
+Polkadot & nominated PoS & proposal, backing \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The consequence is blunt: \code{Chain::has\_pos\_validators()} returns
+\code{false} for Bitcoin, and the analytics refuse to compute a participation
+rate there. Reporting ``0\% participation'' for a chain with no validators is
+not a rounding error; it is a measurement that was never taken.
+
+Duty frequency also differs by three orders of magnitude --- 144 slots per day
+on Bitcoin against roughly 432{,}000 on Solana --- so an alerting threshold
+expressed as a \emph{count} of missed duties is meaningless across chains. Rates
+only, with denominators drawn from the chain.
+
+\subsection{Finality, and why reorgs change answers}
+
+An observation is not true when it is seen. FurlDB carries four states:
+\code{Pending}, \code{Confirmed}, \code{Finalized} and \code{Orphaned}.
+
+Two rules matter, and both were shaped by testing rather than by design
+ambition:
+
+\textbf{Orphaned records are retained, not deleted.} Deleting a reorged duty
+destroys the evidence that a validator \emph{thought} it had produced a block. A
+validator that routinely produces blocks which get orphaned has a different
+problem from one that misses slots, and the two are indistinguishable once the
+record is gone.
+
+\textbf{A rewind demotes.} Our first implementation marked orphans and left the
+survivors alone. A duty at height 19{,}900 was \code{Confirmed} against a head of
+20{,}000; after a reorg to 19{,}900 the chain no longer buries it, so it must
+return to \code{Pending}. Leaving the stale classification quietly promotes
+unsettled duties into a participation denominator --- inflating the rate with
+work that is no longer proven. The benchmark in Section~\ref{sec:validator}
+exposed this, not a review.
+
+\subsection{Asset semantics}
+
+\code{SUM(value)} over a mixed-asset table returns a number with no unit. One
+USDC is $10^6$ minor units; one ETH is $10^{18}$. Their sum is neither amount.
+
+\code{Amount} therefore carries its asset, refuses cross-asset addition at
+runtime, and uses checked arithmetic throughout. \code{wrapping\_add} on a
+ledger total is a silent corruption bug, and the earlier draft of this engine
+used it. Per-asset totals live in a \code{Portfolio}; the only sanctioned
+cross-asset sum is \code{stablecoin\_usd()}, which returns \code{None} the
+moment a volatile asset is present.
+
+\subsection{Measured}
+
+\begin{table}[h]
+\centering
+\caption{Validator duty ledger, 4{,}000{,}000 duties (200 validators $\times$
+20{,}000 slots), Ethereum-shaped, 2 confirmations.}
+\label{tab:validator}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Operation & Result \\
+\midrule
+Ingest 4M duties & 667\,ms \quad (5.99\,M duties/s, 167\,ns/duty) \\
+Full replay of the feed & 820\,ms, ledger size unchanged \\
+Network participation & 97.55\% (3{,}901{,}640 performed / 97{,}960 missed) \\
+Pending, excluded from denominator & 400 duties \\
+Nakamoto coefficient & $>1/3$: 48 entities \quad $>1/2$: 76 entities \\
+Reorg at height 19{,}900 & 20{,}000 duties orphaned in 42.9\,ms \\
+Reorg below finalised head & refused \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Ingestion is idempotent by construction: a duty's identity is a hash of
+$(\text{chain}, \text{validator}, \text{kind}, \text{height}, \text{epoch})$,
+deliberately excluding the observation timestamp, so a retry with a fresh
+timestamp is recognised as the same duty. A full replay of the feed leaves the
+ledger byte-identical.
+
+Participation returns \code{Option<f64>}, not \code{f64}. When nothing has
+settled it yields \code{None}, so a dashboard cannot render ``0\%'' for a
+measurement it never took. That distinction has cost more production dashboards
+their credibility than any performance bug in this paper.
+
 \section{Correctness}
 \label{sec:correctness}
 
 A faster engine that returns wrong financial numbers is a failed project. The
-test suite contains 23 tests; the load-bearing ones are differential.
+test suite contains 53 tests; the load-bearing ones are differential.
 
 \begin{itemize}[leftmargin=1.4em,itemsep=0.2em]
   \item The parallel kernel is asserted equal to the single-threaded kernel at
@@ -422,13 +589,22 @@ test suite contains 23 tests; the load-bearing ones are differential.
   \item A dedicated test asserts that delta accumulation \emph{does}
         double-count on replay and that replacement does \emph{not}, so the
         guarantee is pinned by a failing counterexample rather than by comment.
+  \item Cross-asset addition returns \code{AssetMismatch}, and \code{i64}
+        overflow returns \code{Overflow}. Neither wraps.
+  \item A reorg below the finalised head is refused, and the chain state is
+        asserted unchanged after the refusal.
+  \item A rewind is asserted to demote \code{Confirmed} to \code{Pending}, and
+        to remove the demoted duty from the participation denominator.
+  \item A duty kind that does not exist on a chain is rejected at ingest rather
+        than stored, so a mis-mapped adapter fails loudly.
 \end{itemize}
 
-The accumulator uses \code{wrapping\_add} rather than checked addition. This is
-a deliberate choice with a stated precondition: sums of minor-unit amounts at
-FurlPay's scale stay inside $2^{63}$, and silent wraparound in a ledger is
-unacceptable, so the invariant must be enforced at ingest by a range check. It
-is not yet implemented, and Section~\ref{sec:limits} says so.
+The payment accumulator uses \code{wrapping\_add} rather than checked addition.
+This is a deliberate choice with a stated precondition: sums of minor-unit
+amounts at FurlPay's scale stay inside $2^{63}$, and silent wraparound in a
+ledger is unacceptable, so the invariant must be enforced at ingest by a range
+check. It is not yet implemented, and Section~\ref{sec:limits} says so. The
+validator ledger does not have this exposure: it counts duties, not money.
 
 \section{Threats to validity}
 \label{sec:threats}
@@ -464,6 +640,25 @@ quantises to one tick. We now time batches of 20{,}000 operations and report the
 batch count beside every sub-microsecond figure. A benchmark that reports a
 number finer than its instrument's resolution is reporting the instrument.
 
+\textbf{The chain table is documentation, not measurement.} The storage engines
+in Table~\ref{tab:chains} are established from client documentation and source,
+not from instrumenting a running node of each network. The Bitcoin row is the
+strongest, resting on the project's own \code{doc/files.md}; the consensus-client
+rows (Prysm, Teku) are the weakest, and are included because they matter less
+than the execution clients.
+
+\textbf{The validator workload is synthetic.} Table~\ref{tab:validator} reports
+a generated Ethereum-shaped duty feed with a per-validator miss rate between
+0.5\% and 4.4\%. It measures ledger mechanics --- deduplication, finality
+transitions, reorg rollback --- and says nothing about how a real beacon chain's
+duty distribution is shaped, nor about the cost of ingesting from a live node.
+No adapter has been run against a real client.
+
+\textbf{No node integration exists.} FurlDB cannot yet read LevelDB, RocksDB,
+Pebble, MDBX or bbolt. The validator layer consumes records supplied by a caller.
+The distance between this and "attach to a validator and report" is the largest
+gap in the validator work, and it is a reader's job to notice it.
+
 \section{Limitations and non-goals}
 \label{sec:limits}
 
@@ -483,16 +678,23 @@ FurlDB is a kernel, not a database, and the distinction is load-bearing.
         Section~\ref{sec:correctness}.
   \item \textbf{No concurrency story beyond parallel scans.} Write concurrency
         is out of scope until the engine has a write path at all.
+  \item \textbf{No reader for any node database.} Not LevelDB, RocksDB, Pebble,
+        MDBX or bbolt. The validator layer takes records from a caller, so the
+        chain table in Section~\ref{sec:validator} describes what \emph{would}
+        be read, not what is read today.
+  \item \textbf{No live validator integration.} No adapter has been run against
+        a running beacon node, validator client, or RPC endpoint.
 \end{itemize}
 
 \section{Future work}
 
 In rough priority order: a Parquet reader with predicate pushdown, since the
-current ingest path is the least realistic part of the system; an exact
-integer-overflow guard at ingest; a high-cardinality benchmark variant to
-characterise where the design stops winning; and a unified harness running
-SQLite, DuckDB and FurlDB under one protocol to retire the caveat in
-Section~\ref{sec:threats}.
+current ingest path is the least realistic part of the system; a read-only
+adapter for at least one node database, to convert the chain table from
+documentation into an integration; an exact integer-overflow guard at ingest; a
+high-cardinality benchmark variant to characterise where the design stops
+winning; and a unified harness running SQLite, DuckDB and FurlDB under one
+protocol to retire the caveat in Section~\ref{sec:threats}.
 
 We are deliberately not prioritising approximate aggregation. For a dashboard,
 0.8\% error on a distinct-wallet count is invisible; for a reconciliation
@@ -505,7 +707,8 @@ FurlDB answers FurlPay's dominant analytical query in 22.03\,ms at ten million
 rows, against 578\,ms for DuckDB and 448\,s for SQLite, using four ordinary
 techniques and no dependencies. It answers the same query in 0.181\,ms when the
 aggregate is maintained, and we are explicit that this second number measures
-incremental maintenance rather than scan speed.
+incremental maintenance rather than scan speed. It ingests validator duties at
+5.99\,M/s with idempotent replay and reorg-safe participation.
 
 The engineering conclusion we consider most transferable is negative: for this
 workload, a fork of a mature engine has little to offer, because the
@@ -513,10 +716,20 @@ specialisations a fork would add are already present upstream. The available win
 was not a better optimiser. It was the removal of per-row indirection that
 generality requires and a single-workload kernel does not.
 
+The second conclusion is about scope. Every production node we surveyed stores
+state in an LSM tree, a B+tree, or flat files, and none of them can answer
+"which validators missed duties last epoch" without a scan. The case for an
+analytical projection beside the node is therefore structural, not a preference
+--- and the same argument that rules out replacing the node's database also
+rules out pretending the projection is a database. FurlDB is a kernel. Its
+credibility depends on continuing to say so.
+
 \section*{Availability}
 
 Source, tests and benchmark harness: \url{https://github.com/FurlPay/furldb}.
-Every figure in this paper is reproducible with \code{furldb bench} and
-\code{furldb bench-index} on the stated hardware.
+Every figure in this paper is reproducible with \code{furldb bench},
+\code{furldb bench-index} and \code{furldb validator-bench} on the stated
+hardware; \code{furldb chains} prints the capability table in
+Section~\ref{sec:validator}.
 
 \end{document}

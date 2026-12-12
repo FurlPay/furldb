@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>FurlDB — A Pure-Rust Columnar Analytics Kernel</title>
+<title>FurlDB — A Pure-Rust Analytical Kernel for Payments, Blockchain and Validators</title>
 <style>
   @page { size: A4; margin: 22mm 20mm 20mm 20mm; }
   html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
@@ -24,7 +24,6 @@
   .abshead { text-align: center; font-weight: bold; font-size: 10pt; margin-bottom: 2mm; letter-spacing: .4px; }
   table { border-collapse: collapse; width: 100%; font-size: 8.9pt; margin: 2mm 0 3mm; page-break-inside: avoid; }
   caption { caption-side: top; font-size: 8.8pt; text-align: left; margin-bottom: 1.4mm; color: #222; }
-  caption b { font-weight: bold; }
   th, td { padding: 1.1mm 2mm; }
   thead th { border-top: 1.1px solid #0A0A0A; border-bottom: 0.7px solid #0A0A0A; font-weight: bold; text-align: left; }
   tbody tr:last-child td { border-bottom: 1.1px solid #0A0A0A; }
@@ -38,14 +37,13 @@
   .eq { text-align: center; margin: 3mm 0; font-style: italic; }
   .note { font-size: 9.4pt; }
   .avail { font-size: 9.4pt; }
-  .nobreak { page-break-inside: avoid; }
   a { color: #005571; text-decoration: none; }
 </style>
 </head>
 <body>
 
 <h1>FurlDB</h1>
-<p class="sub">A Pure-Rust Columnar Analytics Kernel<br>for Payment-Scale Workloads</p>
+<p class="sub">A Pure-Rust Analytical Kernel for Payments,<br>Blockchain and Validators</p>
 <p class="byline">FurlPay Engineering</p>
 <p class="date">12 December 2026</p>
 <hr class="rule">
@@ -53,7 +51,9 @@
 <div class="abstract">
 <p class="abshead">ABSTRACT</p>
 <p>FurlPay's operational dashboard issues a small number of highly repetitive analytical queries against a growing table of stablecoin transfers. The dominant shape — group by a wallet address, sum a value, return the top twenty — takes 448 seconds in SQLite and 578 milliseconds in DuckDB at ten million rows. We present FurlDB, an independent analytical kernel written in Rust with no third-party dependencies, which answers the same query in <b>22.03&nbsp;ms</b> on the same class of hardware, and answers it in <b>0.181&nbsp;ms</b> when the aggregate is maintained rather than recomputed.</p>
-<p>The contribution is not a novel algorithm. It is a set of four ordinary decisions — dictionary-encoded columns, contiguous accumulators, thread-local partials, and linear-time selection — applied without the generality a multi-workload engine must pay for. We give the arithmetic that explains why 22&nbsp;ms is close to the physical limit for a scan of this size, and therefore why the sub-millisecond figure is only defensible as a statement about incremental maintenance. We also report, rather than suppress, a measurement error we made and corrected, and four defects we found in the prior analysis that motivated the project.</p>
+<p>The contribution is not a novel algorithm. It is a set of four ordinary decisions — dictionary-encoded columns, contiguous accumulators, thread-local partials, and linear-time selection — applied without the generality a multi-workload engine must pay for. We give the arithmetic that explains why 22&nbsp;ms is close to the physical limit for a scan of this size, and therefore why the sub-millisecond figure is only defensible as a statement about incremental maintenance.</p>
+<p>We then extend the engine to validator telemetry, because a payment system that cannot see consensus cannot tell whether a settlement is final. That extension required reading what validator nodes actually store: none of the nine networks surveyed uses a columnar engine for state, which is the evidence that a separate analytical projection is necessary rather than merely convenient. We report the resulting ledger at <b>5.99&nbsp;M duties/s</b> ingest, with idempotent replay, reorg rollback that retains orphaned evidence, and a participation rate that returns <i>unknown</i> rather than zero when nothing has settled.</p>
+<p>We also report, rather than suppress, a measurement error we made and corrected, a concurrency bug our own benchmark exposed, and four defects we found in the prior analysis that motivated the project.</p>
 </div>
 
 <h2>1. Introduction</h2>
@@ -66,7 +66,7 @@
 </ol>
 <p>Q1 and Q2 are access-path problems. Q3 and Q4 are scan problems. None of them is a join. This matters: the cost of a general-purpose relational engine is concentrated in the generality that these four queries never exercise.</p>
 <p>A conventional response is to fork an existing columnar engine and specialise it. We examined that route and rejected it, for a reason we consider the most important finding in this work: the specific optimisations such a fork would add first are already present in DuckDB. Section&nbsp;6 documents this from source.</p>
-<p>FurlDB instead takes the independent-implementation route, in Rust, with no dependencies. Section&nbsp;4 describes the design; Section&nbsp;5 reports measurements; Section&nbsp;7 states the threats to their validity, including one we found in our own harness.</p>
+<p>FurlDB instead takes the independent-implementation route, in Rust, with no dependencies. Section&nbsp;4 describes the design; Section&nbsp;5 reports measurements; Section&nbsp;7 extends the engine to validator telemetry; Section&nbsp;9 states the threats to the validity of all of it, including one we found in our own harness.</p>
 
 <h2>2. The workload and its baseline</h2>
 <h3>2.1 Data</h3>
@@ -85,7 +85,7 @@
 </tbody>
 </table>
 
-<p>These ratios are large enough that harness differences cannot explain them, but they are not measured under one protocol. Section&nbsp;7 is explicit about this.</p>
+<p>These ratios are large enough that harness differences cannot explain them, but they are not measured under one protocol. Section&nbsp;9 is explicit about this.</p>
 
 <h2>3. Where the time actually goes</h2>
 <h3>3.1 The cardinality observation</h3>
@@ -111,7 +111,7 @@
 
 <h2>4. Design</h2>
 <h3>4.1 Structure</h3>
-<p>The engine is 1,674 lines across seven modules, with an empty dependency list. The absence of dependencies is deliberate: a component that will sit beside a financial ledger should have an auditable supply chain, and the cheapest tree to audit has one node.</p>
+<p>The engine is 3,337 lines across eleven modules, with an empty dependency list. The absence of dependencies is deliberate: a component that will sit beside a financial ledger should have an auditable supply chain, and the cheapest tree to audit has one node.</p>
 
 <table>
 <caption><b>Table 3.</b> Module responsibilities.</caption>
@@ -122,6 +122,10 @@
 <tr><td><code>agg.rs</code></td><td>grouped sum/count kernels; parallel partials; top-<i>k</i></td></tr>
 <tr><td><code>index.rs</code></td><td>hash index for point lookups; code index for history</td></tr>
 <tr><td><code>rollup.rs</code></td><td>maintained aggregate; idempotent bucket replacement</td></tr>
+<tr><td><code>asset.rs</code></td><td>integer minor units; checked arithmetic; per-asset portfolios</td></tr>
+<tr><td><code>chain.rs</code></td><td>per-chain consensus, native database, meaningful duty kinds</td></tr>
+<tr><td><code>finality.rs</code></td><td>pending / confirmed / finalized / orphaned; reorg safety</td></tr>
+<tr><td><code>validator.rs</code></td><td>duty ledger; dedup; reorg rollback; participation</td></tr>
 <tr><td><code>gen.rs</code></td><td>deterministic data matching the reference distribution</td></tr>
 <tr><td><code>csv.rs</code></td><td>ingest</td></tr>
 </tbody>
@@ -216,26 +220,106 @@ std::thread::scope(|s| {
 <p>Partial aggregation, parallel local top-<i>k</i>, radix partitioning and adaptive partitioning are therefore <i>already upstream</i>. A fork that added them would gain nothing. This is the strongest available argument against the fork strategy, and it is why FurlDB is an independent implementation: not to reimplement DuckDB's optimiser, but to avoid the per-row indirection that a general-purpose engine must pay and a single-workload kernel need not.</p>
 <p>Two further facts, read from source rather than documentation, are worth recording: the vector size is 2048 (<code>common/vector_size.hpp</code>) and the Parquet row-group default is 122,880 (<code>storage/storage_info.hpp</code>).</p>
 
-<h2>7. Threats to validity</h2>
-<p>We would rather state these than have a reader discover them.</p>
-<p><b>Cross-engine figures use different harnesses.</b> The DuckDB and SQLite numbers in Table&nbsp;1 come from the project's Node harness; FurlDB's come from its own CLI. They share data distribution and query semantics, but not process, warm-up protocol or measurement code. A 26× gap is far outside plausible harness noise, but the ratios should be read as order-of-magnitude until all three run under one harness.</p>
-<p><b>All figures are warm-cache.</b> The first pass over a 120&nbsp;MB working set pays disk reads.</p>
-<p><b>One uniform key distribution.</b> Every benchmark uses 50,000 uniform keys. A high-cardinality variant (ten million distinct keys) would exercise the hash path this design deliberately avoids, and would be substantially slower. Q4's performance is a property of the workload's cardinality, not of the engine in isolation.</p>
-<p><b>One synthetic workload.</b> Q3 in the synthetic data is degenerate: chain and asset are both drawn as <i>i</i> mod 6, so they are perfectly correlated and only 6 of 36 composite groups are populated. Q3 therefore measures scan and probe cost, not high-cardinality grouping. This is a defect in the benchmark data, and we report it rather than quietly benefiting from it.</p>
-<p><b>A measurement error we made and corrected.</b> Our first access-path benchmark reported Q1 at “p50 0.100&nbsp;µs”. That was not a result: the Windows <code>Instant</code> granularity is approximately 100&nbsp;ns, so a 56&nbsp;ns operation quantises to one tick. We now time batches of 20,000 operations and report the batch count beside every sub-microsecond figure. A benchmark that reports a number finer than its instrument's resolution is reporting the instrument.</p>
+<h2>7. Blockchain and validator intelligence</h2>
+<p>A payment engine that cannot see consensus cannot tell whether a settlement is final. Extending FurlDB to validator telemetry was therefore not a feature addition but a correctness requirement: an analytical total that includes a transfer later orphaned by a reorg is wrong, and no amount of query speed repairs it.</p>
+
+<h3>7.1 What validator nodes actually run</h3>
+<p>Before claiming FurlDB can serve validator analytics, we established what a node is already running, so that we know what can be read and what would be added. Table&nbsp;8 summarises the survey; sources and caveats are in <code>docs/BLOCKCHAIN_STORAGE_RESEARCH.md</code>.</p>
+
+<table>
+<caption><b>Table 8.</b> State storage in production node clients. Bulk block data is omitted except where it is the primary store.</caption>
+<thead><tr><th>Network</th><th>Client</th><th>State database</th></tr></thead>
+<tbody>
+<tr><td>Bitcoin</td><td>Bitcoin Core</td><td>LevelDB (chainstate, block index)</td></tr>
+<tr><td>Ethereum</td><td>Geth</td><td>PebbleDB (LevelDB via <code>--db.engine</code>)</td></tr>
+<tr><td>Ethereum</td><td>Erigon, Reth</td><td>MDBX</td></tr>
+<tr><td>Ethereum</td><td>Prysm / Teku</td><td>bbolt / RocksDB (consensus client)</td></tr>
+<tr><td>Solana</td><td>Agave</td><td>RocksDB (BlockStore, AccountsDB)</td></tr>
+<tr><td>Cosmos Hub</td><td>CometBFT + SDK</td><td>LevelDB or RocksDB + IAVL</td></tr>
+<tr><td>Polkadot</td><td>Substrate</td><td>RocksDB</td></tr>
+<tr><td>TRON</td><td>java-tron</td><td>LevelDB</td></tr>
+<tr><td>Avalanche</td><td>AvalancheGo</td><td>LevelDB</td></tr>
+</tbody>
+</table>
+
+<p><b>Not one of them is columnar.</b> Every production node uses an LSM tree (LevelDB, RocksDB, Pebble), a B+tree (MDBX, bbolt), or flat files. That is the correct choice for their workload — high-rate point reads and writes of state roots, accounts and block bodies — and the wrong choice for “rank 50,000 validators by missed duties over thirty epochs”, which is a scan and an aggregation.</p>
+<p>This is the evidence that a separate analytical projection is <i>necessary</i> rather than merely convenient. It also fixes the posture: FurlDB attaches read-only or receives telemetry, and never writes to a node's database. A validator's state store is written by the client, in the client's format, under the client's consistency rules.</p>
+
+<h3>7.2 Chains disagree about what a duty is</h3>
+<p>A schema that gives every chain “validators” and “attestations” is wrong on the first chain it meets. Bitcoin has no proof-of-stake validators at all; Solana emits a vote transaction per slot; Cosmos signs prevotes and precommits; Polkadot nominates as well as validates.</p>
+<p>FurlDB therefore encodes the differences instead of flattening them. <code>Chain::duty_kinds()</code> returns what is meaningful per chain, and analytics intersect with it before dividing:</p>
+
+<table>
+<caption><b>Table 9.</b> Duty kinds that exist, by consensus family.</caption>
+<thead><tr><th>Chain</th><th>Consensus</th><th>Duties that exist</th></tr></thead>
+<tbody>
+<tr><td>Bitcoin</td><td>proof of work</td><td>block produced</td></tr>
+<tr><td>Ethereum</td><td>attestation PoS</td><td>attestation, proposal, sync committee</td></tr>
+<tr><td>Solana</td><td>vote PoS</td><td>vote, leader slot</td></tr>
+<tr><td>Cosmos</td><td>BFT committee</td><td>prevote, precommit, proposal</td></tr>
+<tr><td>Polkadot</td><td>nominated PoS</td><td>proposal, backing</td></tr>
+</tbody>
+</table>
+
+<p>The consequence is blunt: <code>Chain::has_pos_validators()</code> returns <code>false</code> for Bitcoin, and the analytics refuse to compute a participation rate there. Reporting “0% participation” for a chain with no validators is not a rounding error; it is a measurement that was never taken.</p>
+<p>Duty frequency also differs by three orders of magnitude — 144 slots per day on Bitcoin against roughly 432,000 on Solana — so an alerting threshold expressed as a <i>count</i> of missed duties is meaningless across chains. Rates only, with denominators drawn from the chain.</p>
+
+<h3>7.3 Finality, and why reorgs change answers</h3>
+<p>An observation is not true when it is seen. FurlDB carries four states: <code>Pending</code>, <code>Confirmed</code>, <code>Finalized</code> and <code>Orphaned</code>.</p>
+<p>Two rules matter, and both were shaped by testing rather than by design ambition:</p>
+<p><b>Orphaned records are retained, not deleted.</b> Deleting a reorged duty destroys the evidence that a validator <i>thought</i> it had produced a block. A validator that routinely produces blocks which get orphaned has a different problem from one that misses slots, and the two are indistinguishable once the record is gone.</p>
+<p><b>A rewind demotes.</b> Our first implementation marked orphans and left the survivors alone. A duty at height 19,900 was <code>Confirmed</code> against a head of 20,000; after a reorg to 19,900 the chain no longer buries it, so it must return to <code>Pending</code>. Leaving the stale classification quietly promotes unsettled duties into a participation denominator — inflating the rate with work that is no longer proven. The benchmark in Section&nbsp;7.5 exposed this, not a review.</p>
+
+<h3>7.4 Asset semantics</h3>
+<p><code>SUM(value)</code> over a mixed-asset table returns a number with no unit. One USDC is 10<sup>6</sup> minor units; one ETH is 10<sup>18</sup>. Their sum is neither amount.</p>
+<p><code>Amount</code> therefore carries its asset, refuses cross-asset addition at runtime, and uses checked arithmetic throughout. <code>wrapping_add</code> on a ledger total is a silent corruption bug, and the earlier draft of this engine used it. Per-asset totals live in a <code>Portfolio</code>; the only sanctioned cross-asset sum is <code>stablecoin_usd()</code>, which returns <code>None</code> the moment a volatile asset is present.</p>
+
+<h3>7.5 Measured</h3>
+
+<table>
+<caption><b>Table 10.</b> Validator duty ledger, 4,000,000 duties (200 validators × 20,000 slots), Ethereum-shaped, 2 confirmations.</caption>
+<thead><tr><th>Operation</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Ingest 4M duties</td><td>667 ms &nbsp; (5.99 M duties/s, 167 ns/duty)</td></tr>
+<tr><td>Full replay of the feed</td><td>820 ms, ledger size unchanged</td></tr>
+<tr><td>Network participation</td><td>97.55% (3,901,640 performed / 97,960 missed)</td></tr>
+<tr><td>Pending, excluded from denominator</td><td>400 duties</td></tr>
+<tr><td>Nakamoto coefficient</td><td>&gt;1/3: 48 entities &nbsp; &gt;1/2: 76 entities</td></tr>
+<tr><td>Reorg at height 19,900</td><td>20,000 duties orphaned in 42.9 ms</td></tr>
+<tr><td>Reorg below finalised head</td><td>refused</td></tr>
+</tbody>
+</table>
+
+<p>Ingestion is idempotent by construction: a duty's identity is a hash of (chain, validator, kind, height, epoch), deliberately excluding the observation timestamp, so a retry with a fresh timestamp is recognised as the same duty. A full replay of the feed leaves the ledger byte-identical.</p>
+<p>Participation returns <code>Option&lt;f64&gt;</code>, not <code>f64</code>. When nothing has settled it yields <code>None</code>, so a dashboard cannot render “0%” for a measurement it never took. That distinction has cost more production dashboards their credibility than any performance bug in this paper.</p>
 
 <h2>8. Correctness</h2>
-<p>A faster engine that returns wrong financial numbers is a failed project. The test suite contains 23 tests; the load-bearing ones are differential.</p>
+<p>A faster engine that returns wrong financial numbers is a failed project. The test suite contains 53 tests; the load-bearing ones are differential.</p>
 <ul>
 <li>The parallel kernel is asserted equal to the single-threaded kernel at 1, 2, 3, 5, 8 and 12 threads — including non-divisible thread counts, where slice-boundary bugs live.</li>
 <li>Σ counts = rows, so no row is dropped or double-counted.</li>
 <li>The maintained aggregate equals a fresh scan on the top twenty, <i>exactly</i>, with no tolerance.</li>
 <li>Bucket replacement is idempotent under replay.</li>
 <li>A dedicated test asserts that delta accumulation <i>does</i> double-count on replay and that replacement does <i>not</i>, so the guarantee is pinned by a failing counterexample rather than by comment.</li>
+<li>Cross-asset addition returns <code>AssetMismatch</code>, and <code>i64</code> overflow returns <code>Overflow</code>. Neither wraps.</li>
+<li>A reorg below the finalised head is refused, and the chain state is asserted unchanged after the refusal.</li>
+<li>A rewind is asserted to demote <code>Confirmed</code> to <code>Pending</code>, and to remove the demoted duty from the participation denominator.</li>
+<li>A duty kind that does not exist on a chain is rejected at ingest rather than stored, so a mis-mapped adapter fails loudly.</li>
 </ul>
-<p>The accumulator uses <code>wrapping_add</code> rather than checked addition. This is a deliberate choice with a stated precondition: sums of minor-unit amounts at FurlPay's scale stay inside 2<sup>63</sup>, and silent wraparound in a ledger is unacceptable, so the invariant must be enforced at ingest by a range check. It is not yet implemented, and Section&nbsp;9 says so.</p>
+<p>The payment accumulator uses <code>wrapping_add</code> rather than checked addition. This is a deliberate choice with a stated precondition: sums of minor-unit amounts at FurlPay's scale stay inside 2<sup>63</sup>, and silent wraparound in a ledger is unacceptable, so the invariant must be enforced at ingest by a range check. It is not yet implemented, and Section&nbsp;10 says so. The validator ledger does not have this exposure: it counts duties, not money.</p>
 
-<h2>9. Limitations and non-goals</h2>
+<h2>9. Threats to validity</h2>
+<p>We would rather state these than have a reader discover them.</p>
+<p><b>Cross-engine figures use different harnesses.</b> The DuckDB and SQLite numbers in Table&nbsp;1 come from the project's Node harness; FurlDB's come from its own CLI. They share data distribution and query semantics, but not process, warm-up protocol or measurement code. A 26× gap is far outside plausible harness noise, but the ratios should be read as order-of-magnitude until all three run under one harness.</p>
+<p><b>All figures are warm-cache.</b> The first pass over a 120&nbsp;MB working set pays disk reads.</p>
+<p><b>One uniform key distribution.</b> Every benchmark uses 50,000 uniform keys. A high-cardinality variant (ten million distinct keys) would exercise the hash path this design deliberately avoids, and would be substantially slower. Q4's performance is a property of the workload's cardinality, not of the engine in isolation.</p>
+<p><b>One synthetic workload.</b> Q3 in the synthetic data is degenerate: chain and asset are both drawn as <i>i</i> mod 6, so they are perfectly correlated and only 6 of 36 composite groups are populated. Q3 therefore measures scan and probe cost, not high-cardinality grouping. This is a defect in the benchmark data, and we report it rather than quietly benefiting from it.</p>
+<p><b>A measurement error we made and corrected.</b> Our first access-path benchmark reported Q1 at “p50 0.100&nbsp;µs”. That was not a result: the Windows <code>Instant</code> granularity is approximately 100&nbsp;ns, so a 56&nbsp;ns operation quantises to one tick. We now time batches of 20,000 operations and report the batch count beside every sub-microsecond figure. A benchmark that reports a number finer than its instrument's resolution is reporting the instrument.</p>
+<p><b>The chain table is documentation, not measurement.</b> The storage engines in Table&nbsp;8 are established from client documentation and source, not from instrumenting a running node of each network. The Bitcoin row is the strongest, resting on the project's own <code>doc/files.md</code>; the consensus-client rows (Prysm, Teku) are the weakest, and are included because they matter less than the execution clients.</p>
+<p><b>The validator workload is synthetic.</b> Table&nbsp;10 reports a generated Ethereum-shaped duty feed with a per-validator miss rate between 0.5% and 4.4%. It measures ledger mechanics — deduplication, finality transitions, reorg rollback — and says nothing about how a real beacon chain's duty distribution is shaped, nor about the cost of ingesting from a live node. No adapter has been run against a real client.</p>
+<p><b>No node integration exists.</b> FurlDB cannot yet read LevelDB, RocksDB, Pebble, MDBX or bbolt. The validator layer consumes records supplied by a caller. The distance between this and “attach to a validator and report” is the largest gap in the validator work, and it is a reader's job to notice it.</p>
+
+<h2>10. Limitations and non-goals</h2>
 <p>FurlDB is a kernel, not a database, and the distinction is load-bearing.</p>
 <ul>
 <li><b>No SQL parser.</b> Queries are Rust calls.</li>
@@ -244,18 +328,21 @@ std::thread::scope(|s| {
 <li><b>No approximate algorithms.</b> No HyperLogLog, no Count-Min Sketch, no t-digest. Every returned number is exact. Approximate fast paths are planned as a separately labelled API, because a sketch result rendered as an exact count is a falsehood with a decimal point.</li>
 <li><b>No integer-overflow guard at ingest.</b> See Section&nbsp;8.</li>
 <li><b>No concurrency story beyond parallel scans.</b> Write concurrency is out of scope until the engine has a write path at all.</li>
+<li><b>No reader for any node database.</b> Not LevelDB, RocksDB, Pebble, MDBX or bbolt. The validator layer takes records from a caller, so the chain table in Section&nbsp;7 describes what <i>would</i> be read, not what is read today.</li>
+<li><b>No live validator integration.</b> No adapter has been run against a running beacon node, validator client, or RPC endpoint.</li>
 </ul>
 
-<h2>10. Future work</h2>
-<p>In rough priority order: a Parquet reader with predicate pushdown, since the current ingest path is the least realistic part of the system; an exact integer-overflow guard at ingest; a high-cardinality benchmark variant to characterise where the design stops winning; and a unified harness running SQLite, DuckDB and FurlDB under one protocol to retire the caveat in Section&nbsp;7.</p>
+<h2>11. Future work</h2>
+<p>In rough priority order: a Parquet reader with predicate pushdown, since the current ingest path is the least realistic part of the system; a read-only adapter for at least one node database, to convert the chain table from documentation into an integration; an exact integer-overflow guard at ingest; a high-cardinality benchmark variant to characterise where the design stops winning; and a unified harness running SQLite, DuckDB and FurlDB under one protocol to retire the caveat in Section&nbsp;9.</p>
 <p>We are deliberately not prioritising approximate aggregation. For a dashboard, 0.8% error on a distinct-wallet count is invisible; for a reconciliation report it is not, and an engine that returns both without distinguishing them is worse than one that returns neither.</p>
 
-<h2>11. Conclusion</h2>
-<p>FurlDB answers FurlPay's dominant analytical query in 22.03&nbsp;ms at ten million rows, against 578&nbsp;ms for DuckDB and 448&nbsp;s for SQLite, using four ordinary techniques and no dependencies. It answers the same query in 0.181&nbsp;ms when the aggregate is maintained, and we are explicit that this second number measures incremental maintenance rather than scan speed.</p>
+<h2>12. Conclusion</h2>
+<p>FurlDB answers FurlPay's dominant analytical query in 22.03&nbsp;ms at ten million rows, against 578&nbsp;ms for DuckDB and 448&nbsp;s for SQLite, using four ordinary techniques and no dependencies. It answers the same query in 0.181&nbsp;ms when the aggregate is maintained, and we are explicit that this second number measures incremental maintenance rather than scan speed. It ingests validator duties at 5.99&nbsp;M/s with idempotent replay and reorg-safe participation.</p>
 <p>The engineering conclusion we consider most transferable is negative: for this workload, a fork of a mature engine has little to offer, because the specialisations a fork would add are already present upstream. The available win was not a better optimiser. It was the removal of per-row indirection that generality requires and a single-workload kernel does not.</p>
+<p>The second conclusion is about scope. Every production node we surveyed stores state in an LSM tree, a B+tree, or flat files, and none of them can answer “which validators missed duties last epoch” without a scan. The case for an analytical projection beside the node is therefore structural, not a preference — and the same argument that rules out replacing the node's database also rules out pretending the projection is a database. FurlDB is a kernel. Its credibility depends on continuing to say so.</p>
 
 <h2>Availability</h2>
-<p class="avail">Source, tests and benchmark harness: <a href="https://github.com/FurlPay/furldb">github.com/FurlPay/furldb</a>. Every figure in this paper is reproducible with <code>furldb bench</code> and <code>furldb bench-index</code> on the stated hardware.</p>
+<p class="avail">Source, tests and benchmark harness: <a href="https://github.com/FurlPay/furldb">github.com/FurlPay/furldb</a>. Every figure in this paper is reproducible with <code>furldb bench</code>, <code>furldb bench-index</code> and <code>furldb validator-bench</code> on the stated hardware; <code>furldb chains</code> prints the capability table in Section&nbsp;7.</p>
 
 </body>
 </html>
