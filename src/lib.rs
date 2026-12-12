@@ -48,6 +48,8 @@
 
 pub mod agg;
 pub mod asset;
+pub mod bitmap;
+pub mod cache;
 pub mod chain;
 pub mod column;
 pub mod csv;
@@ -56,16 +58,22 @@ pub mod gen;
 pub mod index;
 pub mod rollup;
 pub mod table;
+pub mod topk;
 pub mod validator;
+pub mod zone;
 
-pub use agg::{group_sum_parallel, group_sum_single, top_k_by_sum, GroupSums};
+pub use agg::{adaptive_threads, group_sum_parallel, group_sum_single, top_k_by_sum, GroupSums};
+pub use bitmap::{Bitmap, ParticipationBitmaps};
+pub use cache::ResultCache;
 pub use asset::{Amount, AmountError, Asset, Portfolio};
 pub use chain::{Chain, Consensus, DutyKind, DutyOutcome, NativeDb};
 pub use column::{Column, Dictionary};
 pub use finality::{CanonicalChain, ChainError, Finality};
 pub use rollup::SumRollup;
 pub use table::Table;
+pub use topk::IncrementalTopK;
 pub use validator::{nakamoto_coefficient, DutyLedger, DutyRecord, Ingest, Participation};
+pub use zone::{group_sum_where, group_sum_where_naive, ZoneMap};
 
 /// Crate version, surfaced in the CLI and in benchmark output.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

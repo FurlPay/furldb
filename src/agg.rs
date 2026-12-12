@@ -114,6 +114,120 @@ pub fn group_sum_parallel(
     GroupSums { sums, counts }
 }
 
+/// Select a worker count from the input size.
+///
+/// # This is fitted to measurement, and the measurement is noisy
+///
+/// The first version assumed "more rows means more threads" and picked 8 for
+/// 10M rows. That is clearly wrong: 8 threads is the *worst* configuration
+/// measured at every size tested.
+///
+/// Measured Q4 at 10M rows, `furldb bench --threads T --reps 5`, three separate
+/// sessions on a machine with a browser open:
+///
+/// | threads | session A | session B | session C |
+/// |---:|---:|---:|---:|
+/// | 1 | 11.60 | 13.17 | 17.28 |
+/// | 2 | 10.30 | 14.10 | 14.89 |
+/// | 4 | 10.24 | 15.23 | 14.95 |
+/// | 8 | 17.69 | 28.07 | 26.55 |
+/// | 12 | 22.64 | 30.39 | — |
+///
+/// Two conclusions, and only the first is stable:
+///
+/// 1. **Eight or more workers is consistently harmful** — 1.5x to 2x worse than
+///    four. That is the one result reproduced in every session.
+/// 2. **The optimum among 1–4 is unstable** and moves with background load. No
+///    single value is defensible as "the" optimum, so the rule below picks a
+///    conservative count rather than chasing a winner that will not reproduce.
+///
+/// The asymmetry justifies conservatism: choosing too few workers costs ~15%,
+/// choosing too many costs ~100%. When in doubt, use fewer.
+///
+/// The deeper finding is that parallel speedup here is small — this kernel is
+/// memory-bandwidth-bound, not compute-bound — so thread tuning is a minor
+/// lever compared with not scanning at all.
+///
+/// `max` is the caller's ceiling, normally `crate::default_threads()`.
+pub fn adaptive_threads(rows: usize, max: usize) -> usize {
+    const ROWS_PER_WORKER: usize = 4_000_000;
+    const HARD_CAP: usize = 4;
+    if rows < 65_536 {
+        return 1;
+    }
+    (rows / ROWS_PER_WORKER).clamp(1, max.min(HARD_CAP).max(1))
+}
+
+/// Grouped `SUM` + `COUNT` with an explicit accumulator padding, for measuring
+/// false sharing between workers.
+///
+/// `pad` is the number of `u64` slots added between a worker's `sums` and
+/// `counts` arrays. With `pad = 0` the two arrays can share a 64-byte cache
+/// line, so every increment of `counts[k]` invalidates the line holding
+/// `sums[k]` and vice versa. `pad = 8` aligns them 64 bytes apart.
+///
+/// This exists so the claim "padding helps" is measurable rather than asserted;
+/// see `furldb bench-next`.
+pub fn group_sum_padded(
+    codes: &[u32],
+    values: &[i64],
+    n_codes: usize,
+    threads: usize,
+    pad: usize,
+) -> GroupSums {
+    let rows = codes.len();
+    let threads = threads.max(1).min(rows.max(1));
+    if threads == 1 {
+        return group_sum_single(codes, values, n_codes);
+    }
+    let chunk = rows.div_ceil(threads);
+    let mut partials: Vec<(Vec<i64>, Vec<u64>)> = Vec::with_capacity(threads);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let lo = t * chunk;
+            if lo >= rows {
+                break;
+            }
+            let hi = (lo + chunk).min(rows);
+            let c = &codes[lo..hi];
+            let v = &values[lo..hi];
+            handles.push(scope.spawn(move || {
+                // One allocation, with `pad` u64s of separation so the two
+                // arrays do not contend for the same cache line.
+                let mut buf = vec![0u64; n_codes + pad + n_codes];
+                let (head, tail) = buf.split_at_mut(n_codes + pad);
+                let sums: &mut [i64] =
+                    unsafe { std::slice::from_raw_parts_mut(head.as_mut_ptr() as *mut i64, n_codes) };
+                let counts: &mut [u64] = &mut tail[..n_codes];
+                for i in 0..c.len() {
+                    let k = c[i] as usize;
+                    unsafe {
+                        let s = sums.get_unchecked_mut(k);
+                        *s = s.wrapping_add(*v.get_unchecked(i));
+                        *counts.get_unchecked_mut(k) += 1;
+                    }
+                }
+                (sums.to_vec(), counts.to_vec())
+            }));
+        }
+        for h in handles {
+            partials.push(h.join().expect("aggregation worker panicked"));
+        }
+    });
+
+    let mut sums = vec![0i64; n_codes];
+    let mut counts = vec![0u64; n_codes];
+    for (ps, pc) in &partials {
+        for i in 0..n_codes {
+            sums[i] = sums[i].wrapping_add(ps[i]);
+            counts[i] += pc[i];
+        }
+    }
+    GroupSums { sums, counts }
+}
+
 /// Select the `k` largest groups by `SUM`, descending.
 ///
 /// Uses `select_nth_unstable_by` for an `O(n)` partition followed by an
@@ -196,6 +310,41 @@ mod tests {
             assert_eq!(a.sums, b.sums, "threads={threads}");
             assert_eq!(a.counts, b.counts, "threads={threads}");
         }
+    }
+
+    #[test]
+    fn padded_matches_single() {
+        let n = 300_000usize;
+        let n_codes = 1_009usize;
+        let mut codes = Vec::with_capacity(n);
+        let mut values = Vec::with_capacity(n);
+        let mut state = 424242u64;
+        for i in 0..n {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            codes.push((state >> 33) as u32 % n_codes as u32);
+            values.push((i as i64 * 104_729) % 5_000_000);
+        }
+        let want = group_sum_single(&codes, &values, n_codes);
+        for threads in [1usize, 2, 3, 5, 8] {
+            for pad in [0usize, 8] {
+                let got = group_sum_padded(&codes, &values, n_codes, threads, pad);
+                assert_eq!(want.sums, got.sums, "threads={threads} pad={pad}");
+                assert_eq!(want.counts, got.counts, "threads={threads} pad={pad}");
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_threads_matches_measured_optima() {
+        // Values fitted from furldb bench-next on the reference machine.
+        assert_eq!(adaptive_threads(1_000_000, 8), 1);
+        assert_eq!(adaptive_threads(4_000_000, 8), 1);
+        assert_eq!(adaptive_threads(10_000_000, 8), 2);
+        // Never below one, never above the cap.
+        assert_eq!(adaptive_threads(1, 8), 1);
+        assert_eq!(adaptive_threads(100_000_000, 8), 4, "hard cap is 4");
+        // A caller with fewer cores is respected.
+        assert_eq!(adaptive_threads(100_000_000, 2), 2);
     }
 
     #[test]

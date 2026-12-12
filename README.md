@@ -161,6 +161,40 @@ Being precise about scope is the difference between an engine and a demo.
 SQLite remains FurlPay's transactional authority. FurlDB is an optional read
 path and nothing else.
 
+## Optimisation results
+
+Six candidates, measured individually against their own baseline. Full detail
+and the rejected list: **[docs/OPTIMIZATION_RESULTS.md](docs/OPTIMIZATION_RESULTS.md)**.
+
+| Optimisation | Measured effect | Adopted |
+|---|---|---|
+| Zone-map pruning (1% selectivity) | **4.99×** (10.82 → 2.17 ms) | yes |
+| Incremental top-K | **116×** on query (190 → 1.64 µs) | yes |
+| Accumulator padding (false sharing) | **1.13×** | yes |
+| Duty bitmap vs `Vec<u8>` | **8.0×** less memory, exact | yes |
+| Result cache (generation invalidation) | 0.020 µs hit | yes |
+| Adaptive threading | **negative** — 8 threads is 1.7–2× *worse* than 4 | rule rewritten |
+
+**The negative result matters most.** Every previously published figure was
+measured at 8 threads, which turns out to be the worst configuration tested:
+
+| threads | session A | session B | session C |
+|---:|---:|---:|---:|
+| 1 | 11.60 | 13.17 | 17.28 |
+| 2 | 10.30 | 14.10 | 14.89 |
+| 4 | 10.24 | 15.23 | 14.95 |
+| 8 | 17.69 | 28.07 | 26.55 |
+
+So the published **22.03 ms is pessimistic** — it is an upper bound from an
+over-threaded run. The kernel does roughly 11–15 ms threaded sensibly, and the
+variance between sessions is larger than the gap between the top three
+configurations. The figure is left as published rather than replaced with a
+lower number from a noisier session.
+
+The reason is structural: this kernel is memory-bandwidth-bound, not
+compute-bound. Adding workers adds contention without adding bandwidth, so
+thread tuning is a minor lever compared with not scanning at all.
+
 ## Blockchain & validator intelligence
 
 FurlDB also models validator duty telemetry, because a payment engine that
