@@ -125,30 +125,43 @@ impl Bitmap {
 
 /// The four participation states for one validator set, indexed by
 /// `validator * slots + slot`.
+///
+/// Observations outside either dimension are ignored. Queries for those
+/// coordinates return no state or zero counts.
 #[derive(Debug, Clone)]
 pub struct ParticipationBitmaps {
     pub performed: Bitmap,
     pub missed: Bitmap,
     pub pending: Bitmap,
     pub orphaned: Bitmap,
+    validators: usize,
     slots: usize,
 }
 
 impl ParticipationBitmaps {
+    /// # Panics
+    /// Panics if the number of validator-slot pairs exceeds `usize::MAX`.
     pub fn new(validators: usize, slots: usize) -> Self {
-        let len = validators * slots;
+        let len = validators
+            .checked_mul(slots)
+            .expect("participation dimensions overflow usize");
         Self {
             performed: Bitmap::with_len(len),
             missed: Bitmap::with_len(len),
             pending: Bitmap::with_len(len),
             orphaned: Bitmap::with_len(len),
+            validators,
             slots,
         }
     }
 
     #[inline]
-    fn index(&self, validator: usize, slot: usize) -> usize {
-        validator * self.slots + slot
+    fn index(&self, validator: usize, slot: usize) -> Option<usize> {
+        // Checking only the flat index would let slot `slots` reach the next row.
+        if validator >= self.validators || slot >= self.slots {
+            return None;
+        }
+        Some(validator * self.slots + slot)
     }
 
     /// Set exactly one state for this `(validator, slot)`, clearing the others.
@@ -166,7 +179,9 @@ impl ParticipationBitmaps {
     /// three before setting its own.
     pub fn record(&mut self, validator: usize, slot: usize, state: crate::finality::Finality) {
         use crate::finality::Finality::*;
-        let i = self.index(validator, slot);
+        let Some(i) = self.index(validator, slot) else {
+            return;
+        };
         self.missed.clear(i);
         self.pending.clear(i);
         self.orphaned.clear(i);
@@ -184,7 +199,9 @@ impl ParticipationBitmaps {
     /// Clears the other states, so a slot that was `Pending` and is then
     /// observed missed does not remain pending.
     pub fn record_miss(&mut self, validator: usize, slot: usize) {
-        let i = self.index(validator, slot);
+        let Some(i) = self.index(validator, slot) else {
+            return;
+        };
         self.performed.clear(i);
         self.pending.clear(i);
         self.orphaned.clear(i);
@@ -194,7 +211,7 @@ impl ParticipationBitmaps {
     /// Which state this slot is in, if any. Useful for asserting exclusivity.
     pub fn state_of(&self, validator: usize, slot: usize) -> Option<crate::finality::Finality> {
         use crate::finality::Finality::*;
-        let i = self.index(validator, slot);
+        let i = self.index(validator, slot)?;
         if self.performed.get(i) {
             Some(Confirmed)
         } else if self.missed.get(i) {
@@ -218,7 +235,9 @@ impl ParticipationBitmaps {
 
     /// Participation counts for one validator.
     pub fn for_validator(&self, validator: usize) -> (u64, u64, u64, u64) {
-        let lo = validator * self.slots;
+        let Some(lo) = self.index(validator, 0) else {
+            return (0, 0, 0, 0);
+        };
         let hi = lo + self.slots;
         let count_range = |b: &Bitmap| -> u64 {
             let mut total = 0u64;
@@ -313,6 +332,49 @@ mod tests {
         want.sort_unstable();
         let got: Vec<usize> = b.iter_set().collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    #[should_panic(expected = "participation dimensions overflow usize")]
+    fn participation_dimensions_cannot_wrap_to_an_empty_bitmap() {
+        ParticipationBitmaps::new(usize::MAX / 2 + 1, 2);
+    }
+
+    #[test]
+    fn past_end_slot_cannot_replace_the_next_rows_observation() {
+        use crate::finality::Finality;
+        let mut p = ParticipationBitmaps::new(2, 3);
+        p.record(1, 0, Finality::Pending);
+        p.record(0, 3, Finality::Finalized);
+        assert_eq!(p.for_validator(1), (0, 0, 1, 0));
+
+        p.record_miss(0, 3);
+        assert_eq!(p.for_validator(1), (0, 0, 1, 0));
+        assert_eq!(p.observed(), 1);
+    }
+
+    #[test]
+    fn past_end_slot_does_not_read_the_next_validator() {
+        use crate::finality::Finality;
+        let mut p = ParticipationBitmaps::new(2, 3);
+        p.record(1, 0, Finality::Pending);
+        assert_eq!(p.state_of(0, 3), None);
+        assert_eq!(p.state_of(1, 0), Some(Finality::Pending));
+    }
+
+    #[test]
+    fn participation_ignores_empty_or_out_of_range_rows() {
+        use crate::finality::Finality;
+        for (validators, slots) in [(2, 3), (2, 0), (0, 3)] {
+            let mut p = ParticipationBitmaps::new(validators, slots);
+            for row in [validators, usize::MAX] {
+                p.record(row, 0, Finality::Pending);
+                p.record_miss(row, 0);
+                assert_eq!(p.state_of(row, 0), None);
+                assert_eq!(p.for_validator(row), (0, 0, 0, 0));
+            }
+            assert_eq!(p.observed(), 0);
+        }
     }
 
     #[test]
