@@ -21,7 +21,8 @@ pub const COLUMNS: [&str; 8] = [
     "ts",
 ];
 
-/// Read a `transfers` CSV with a header row.
+/// Read a `transfers` CSV with a header row in [`COLUMNS`] order.
+/// Surrounding whitespace in header fields and a leading UTF-8 BOM are ignored.
 ///
 /// Returns an error rather than panicking on malformed input, and reports the
 /// line number so a bad file is diagnosable.
@@ -32,12 +33,25 @@ pub fn read_transfers(path: &Path) -> io::Result<Table> {
     let header = lines
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty file"))?;
-    let header_cols: Vec<&str> = header.split(',').map(|s| s.trim()).collect();
+    let header = header.strip_prefix('\u{feff}').unwrap_or(header);
+    let header_cols: Vec<&str> = header.split(',').map(str::trim).collect();
     if header_cols.len() != COLUMNS.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("expected {} columns, found {}", COLUMNS.len(), header_cols.len()),
         ));
+    }
+
+    for (i, (&name, expected)) in header_cols.iter().zip(COLUMNS).enumerate() {
+        if name != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "line 1: column {}: expected {expected:?}, found {name:?}",
+                    i + 1
+                ),
+            ));
+        }
     }
 
     let mut block = Vec::new();
@@ -114,6 +128,36 @@ mod tests {
         assert_eq!(t.rows(), 2);
         assert_eq!(t.col("value").as_i64(), &[100, 200]);
         t.encode_strings_checked();
+    }
+
+    #[test]
+    fn validates_header_names_before_assigning_columns_by_position() {
+        let path = std::env::temp_dir().join(format!("furldb-header-{}.csv", std::process::id()));
+        for header in [
+            "block_number,tx_hash,chain,asset,from_addr,to_addr,ts,value",
+            "block_number,tx_hash,chain,asset,from_addr,from_addr,value,ts",
+        ] {
+            fs::write(
+                &path,
+                format!("{header}\n1,tx,eth,USDC,a,b,1750000000,100\n"),
+            )
+            .unwrap();
+            let err = read_transfers(&path).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("line 1"));
+        }
+
+        // Keep accepting a leading BOM and spaces around valid names.
+        let header = COLUMNS.join(", ");
+        fs::write(
+            &path,
+            format!("\u{feff}{header}\r\n1,tx,eth,USDC,a,b,100,1750000000\r\n"),
+        )
+        .unwrap();
+        let t = read_transfers(&path).unwrap();
+        assert_eq!(t.col("value").as_i64(), &[100]);
+        assert_eq!(t.col("ts").as_i64(), &[1_750_000_000]);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
