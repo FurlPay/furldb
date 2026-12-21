@@ -137,18 +137,15 @@ impl IncrementalTopK {
 
     /// Rebuild the heap from current values, dropping all stale entries.
     pub fn compact(&mut self) {
-        self.heap.clear();
-        let mut live: Vec<(i64, Reverse<u32>, u64)> = self
+        // A later decrease can promote any live group, even one outside the
+        // current top k. Heapify all of them using the same ordering as top().
+        self.heap = self
             .values
             .iter()
             .enumerate()
             .filter(|(_, &v)| v != 0)
             .map(|(key, &value)| (value, Reverse(key as u32), self.versions[key]))
             .collect();
-        // Largest first, ties by key ascending — the same order `top` yields.
-        live.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        live.truncate(self.k * 4);
-        self.heap = BinaryHeap::from(live);
     }
 
     /// Entries in the heap, including stale ones.
@@ -199,7 +196,11 @@ mod tests {
                 values[key] = (values[key] + delta).max(0);
                 t.set(key as u32, values[key]);
             }
-            let mut got: Vec<(u32, i64)> = t.top();
+            if round % 10 == 0 {
+                t.compact();
+                assert_eq!(t.heap_len(), t.live_groups());
+            }
+            let got = t.top();
             let mut want: Vec<(u32, i64)> = values
                 .iter()
                 .enumerate()
@@ -208,7 +209,6 @@ mod tests {
                 .collect();
             want.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             want.truncate(20);
-            got.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             assert_eq!(got, want, "round {round}");
         }
     }
@@ -256,6 +256,31 @@ mod tests {
         t.compact();
         let after = t.top();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn compact_preserves_key_order_across_a_tie() {
+        let mut t = IncrementalTopK::new(1, 5);
+        for key in 0..5 {
+            t.set(key, 10);
+        }
+        t.compact();
+        assert_eq!(t.top(), vec![(0, 10)]);
+    }
+
+    #[test]
+    fn compact_keeps_contenders_for_later_decreases() {
+        let mut t = IncrementalTopK::new(1, 5);
+        for key in 0..5 {
+            t.set(key, 10 - i64::from(key));
+        }
+        t.compact();
+        // The fifth group can win without receiving an update itself.
+        for key in 0..3 {
+            t.set(key, 0);
+        }
+        t.set(3, 1);
+        assert_eq!(t.top(), vec![(4, 6)]);
     }
 
     #[test]
